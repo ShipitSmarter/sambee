@@ -6,15 +6,29 @@ import { clearCachedAsyncData } from "../../hooks/useCachedAsyncData";
 import { SambeeThemeProvider } from "../../theme";
 import { LocalDrivesSettings } from "../LocalDrivesSettings";
 
-const { mockCheckHealth, mockGetPairStatus, mockGetCompanionDownloads, mockHasStoredSecret, mockTestPairing, mockUnpairCurrentOrigin } =
-  vi.hoisted(() => ({
-    mockCheckHealth: vi.fn(),
-    mockGetPairStatus: vi.fn(),
-    mockGetCompanionDownloads: vi.fn(),
-    mockHasStoredSecret: vi.fn(),
-    mockTestPairing: vi.fn(),
-    mockUnpairCurrentOrigin: vi.fn(),
-  }));
+const {
+  mockCheckHealth,
+  mockGetPairStatus,
+  mockGetCompanionDownloads,
+  mockHasStoredPairingKey,
+  mockGetKeyPersistenceStatus,
+  mockTestPairing,
+  mockUnpairCurrentOrigin,
+} = vi.hoisted(() => ({
+  mockCheckHealth: vi.fn(),
+  mockGetPairStatus: vi.fn(),
+  mockGetCompanionDownloads: vi.fn(),
+  mockHasStoredPairingKey: vi.fn(),
+  mockGetKeyPersistenceStatus: vi.fn(),
+  mockTestPairing: vi.fn(),
+  mockUnpairCurrentOrigin: vi.fn(),
+}));
+
+vi.mock("../../services/companionSession", () => ({
+  canSignCompanionRequests: () => globalThis.isSecureContext === true && typeof crypto.subtle !== "undefined",
+  getCompanionKeyPersistenceStatus: mockGetKeyPersistenceStatus,
+  subscribeToCompanionSession: vi.fn(() => () => undefined),
+}));
 
 vi.mock("../../components/FileBrowser/CompanionPairingDialog", () => ({
   __esModule: true,
@@ -49,12 +63,12 @@ vi.mock("../../services/companion", () => ({
     initiatePairing: vi.fn(),
     getSettingsStatus: vi.fn().mockResolvedValue({ version: 1, status: "defaults_active", sections: {} }),
   },
-  clearStoredSecret: vi.fn(),
-  hasStoredSecret: mockHasStoredSecret,
+  clearStoredPairingKey: vi.fn(),
+  hasStoredPairingKey: mockHasStoredPairingKey,
   getCompanionAuthProtocolStatus: (health: { auth_protocol_version?: number }) =>
-    (health.auth_protocol_version ?? 0) < 2
+    (health.auth_protocol_version ?? 0) < 3
       ? "companion_update_required"
-      : health.auth_protocol_version === 2
+      : health.auth_protocol_version === 3
         ? "compatible"
         : "browser_update_required",
   isCompanionAuthSignatureMismatch: (error: { response?: { status?: number; data?: { detail?: string } } }) =>
@@ -91,11 +105,12 @@ describe("LocalDrivesSettings", () => {
     vi.stubGlobal("isSecureContext", true);
     vi.stubGlobal("crypto", { subtle: {} });
     vi.clearAllMocks();
+    mockGetKeyPersistenceStatus.mockReturnValue("unavailable");
     clearCachedAsyncData();
     mockNavigatorDevice({
       userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
     });
-    mockCheckHealth.mockResolvedValue({ status: "ok", paired: true, auth_protocol_version: 2 });
+    mockCheckHealth.mockResolvedValue({ status: "ok", paired: true, auth_protocol_version: 3 });
     mockTestPairing.mockResolvedValue({ status: "success" });
     mockGetCompanionDownloads.mockResolvedValue({
       source: "feed",
@@ -120,7 +135,7 @@ describe("LocalDrivesSettings", () => {
 
   it("does not flash the unavailable warning before the first load resolves", async () => {
     mockCheckHealth.mockReturnValue(new Promise(() => undefined));
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
 
     await act(async () => {
       renderSettings();
@@ -132,7 +147,7 @@ describe("LocalDrivesSettings", () => {
 
   it("requires HTTPS for companion actions on an insecure origin", async () => {
     vi.stubGlobal("isSecureContext", false);
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
 
     renderSettings();
 
@@ -155,13 +170,28 @@ describe("LocalDrivesSettings", () => {
     expect(screen.queryByRole("button", { name: LOCAL_DRIVES_PAGE_COPY.pairThisBrowserButton })).not.toBeInTheDocument();
   });
 
+  it("warns when a paired browser key will be lost when the page closes", async () => {
+    mockCheckHealth.mockResolvedValue({ status: "ok", paired: true, auth_protocol_version: 3 });
+    mockGetPairStatus.mockResolvedValue({
+      current_origin: window.location.origin,
+      current_origin_paired: true,
+      status: "paired",
+    });
+    mockHasStoredPairingKey.mockReturnValue(true);
+    mockGetKeyPersistenceStatus.mockReturnValue("session-only");
+
+    renderSettings();
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(LOCAL_DRIVES_PAGE_COPY.sessionOnlyPairingWarning);
+  });
+
   it("shows Unpair This Browser instead of Pair This Browser when this browser is fully paired", async () => {
     mockGetPairStatus.mockResolvedValue({
       current_origin: window.location.origin,
       current_origin_paired: true,
       status: "paired",
     });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
 
     renderSettings();
 
@@ -192,7 +222,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: true,
       status: "paired",
     });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
     renderSettings();
     await user.click(await screen.findByRole("button", { name: LOCAL_DRIVES_PAGE_COPY.downloadSectionTitle }));
     expect(await screen.findByTestId("local-drives-download-surface")).toBeInTheDocument();
@@ -206,7 +236,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: true,
       status: "paired",
     });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
     mockTestPairing.mockResolvedValue({ message: "Pairing with http://localhost:3000 is working." });
 
     renderSettings();
@@ -226,7 +256,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: true,
       status: "paired",
     });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
     mockTestPairing.mockResolvedValueOnce({ status: "success" }).mockRejectedValue({
       response: { status: 403, data: { detail: "Invalid authentication" } },
     });
@@ -243,7 +273,7 @@ describe("LocalDrivesSettings", () => {
 
   it("does not claim readiness when the stored pairing fails verification on load", async () => {
     mockGetPairStatus.mockResolvedValue({ current_origin: window.location.origin, current_origin_paired: true, status: "paired" });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
     mockTestPairing.mockRejectedValue({ response: { status: 403, data: { detail: "Invalid authentication" } } });
 
     renderSettings();
@@ -256,7 +286,7 @@ describe("LocalDrivesSettings", () => {
   it("recommends updating an older Companion instead of re-pairing", async () => {
     mockCheckHealth.mockResolvedValue({ status: "ok", paired: true });
     mockGetPairStatus.mockResolvedValue({ current_origin: window.location.origin, current_origin_paired: true, status: "paired" });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
 
     renderSettings();
 
@@ -267,8 +297,8 @@ describe("LocalDrivesSettings", () => {
   });
 
   it("recommends updating Sambee instead of Companion for a newer protocol", async () => {
-    mockCheckHealth.mockResolvedValue({ status: "ok", paired: true, auth_protocol_version: 3 });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockCheckHealth.mockResolvedValue({ status: "ok", paired: true, auth_protocol_version: 4 });
+    mockHasStoredPairingKey.mockReturnValue(true);
 
     renderSettings();
 
@@ -281,7 +311,7 @@ describe("LocalDrivesSettings", () => {
 
   it("does not suggest re-pairing after a temporary verification failure", async () => {
     mockGetPairStatus.mockResolvedValue({ current_origin: window.location.origin, current_origin_paired: true, status: "paired" });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
     mockTestPairing.mockRejectedValue(new Error("Connection interrupted"));
 
     renderSettings();
@@ -294,7 +324,7 @@ describe("LocalDrivesSettings", () => {
   it("offers retry instead of re-pairing when the pairing status request fails", async () => {
     const user = userEvent.setup();
     mockGetPairStatus.mockRejectedValue(new Error("Connection interrupted"));
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
 
     renderSettings();
 
@@ -312,7 +342,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: true,
       status: "paired",
     });
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
 
     renderSettings();
 
@@ -338,7 +368,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: false,
       status: "pending_local_approval",
     });
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
 
     renderSettings();
 
@@ -361,7 +391,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: true,
       status: "paired",
     });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
 
     renderSettings();
 
@@ -380,7 +410,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: false,
       status: "unpaired",
     });
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
 
     renderSettings();
 
@@ -399,7 +429,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: false,
       status: "unpaired",
     });
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
     mockGetCompanionDownloads.mockRejectedValue({
       response: { data: { detail: "Companion download metadata feed request timed out." } },
       message: "Bad Gateway",
@@ -416,7 +446,7 @@ describe("LocalDrivesSettings", () => {
       current_origin_paired: true,
       status: "paired",
     });
-    mockHasStoredSecret.mockReturnValue(true);
+    mockHasStoredPairingKey.mockReturnValue(true);
     const setTimeoutSpy = vi.spyOn(window, "setTimeout");
 
     renderSettings();
@@ -437,7 +467,7 @@ describe("LocalDrivesSettings", () => {
       platform: "iPhone",
       maxTouchPoints: 5,
     });
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
 
     renderSettings();
 

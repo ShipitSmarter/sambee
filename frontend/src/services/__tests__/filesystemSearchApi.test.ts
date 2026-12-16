@@ -49,15 +49,25 @@ describe("file-system search API", () => {
   });
 
   it("signs a Companion request for the paired site and drive", async () => {
-    const signing = vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValue({ "X-Companion-Secret": "signed" });
+    const signing = vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValue({
+      "X-Companion-Key": "public-key",
+      "X-Companion-Signature": "signature",
+      "X-Companion-Timestamp": "1",
+      "X-Companion-Nonce": "nonce",
+      "X-Companion-Body-SHA256": "body-hash",
+    });
     const fetch = vi.fn().mockResolvedValue(response(fixtures.stream));
     vi.stubGlobal("fetch", fetch);
     const local: FilesystemSearchRequest = { ...request, source: { kind: "local", id: "local-drive:c" } };
     await api.startFilesystemSearch(local, new AbortController().signal, vi.fn());
-    expect(signing).toHaveBeenCalledWith("POST", expect.stringContaining("/browse/c/filesystem-search"));
+    const body = JSON.stringify(local);
+    expect(signing).toHaveBeenCalledWith("POST", expect.stringContaining("/browse/c/filesystem-search"), body);
     expect(fetch).toHaveBeenCalledWith(
       expect.any(String),
-      expect.objectContaining({ headers: expect.objectContaining({ "X-Companion-Secret": "signed" }) })
+      expect.objectContaining({
+        body,
+        headers: expect.objectContaining({ "X-Companion-Key": "public-key", "X-Companion-Signature": "signature" }),
+      })
     );
   });
 
@@ -75,7 +85,13 @@ describe("file-system search API", () => {
   });
 
   it("reports an older Companion and stops before fetching if already cancelled", async () => {
-    vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValue({ "X-Companion-Secret": "signed" });
+    vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValue({
+      "X-Companion-Key": "public-key",
+      "X-Companion-Signature": "signature",
+      "X-Companion-Timestamp": "1",
+      "X-Companion-Nonce": "nonce",
+      "X-Companion-Body-SHA256": "body-hash",
+    });
     const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: "Not Found" }), { status: 404 }));
     vi.stubGlobal("fetch", fetch);
     const local: FilesystemSearchRequest = { ...request, source: { kind: "local", id: "local-drive:c" } };

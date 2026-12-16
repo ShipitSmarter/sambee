@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  buildCompanionWsAuthFrame,
+  buildCompanionWsUrl,
   COMPANION_AUTH_PROTOCOL_VERSION,
   COMPANION_PAIR_CONFIRMATION_PENDING_CODE,
   COMPANION_PAIR_CONFIRMATION_PENDING_DETAIL,
@@ -32,14 +34,67 @@ describe("companion authentication protocol", () => {
   });
 });
 
+describe("companion WebSocket authentication URL", () => {
+  it("returns a credential-free URL for a paired Companion socket", async () => {
+    await companionSession.storePairing();
+
+    const url = await buildCompanionWsUrl();
+
+    expect(url).toBe("ws://localhost:21549/api/ws");
+    expect(new URL(url!).search).toBe("");
+  });
+
+  it("signs the protocol-v3 authenticate frame for GET /api/ws", async () => {
+    await companionSession.storePairing();
+    const frame = JSON.parse(await buildCompanionWsAuthFrame()) as {
+      action: string;
+      key: string;
+      signature: string;
+      timestamp: string;
+      nonce: string;
+      body_sha256: string;
+    };
+    const url = await buildCompanionWsUrl();
+
+    expect(COMPANION_AUTH_PROTOCOL_VERSION).toBe(3);
+    expect(frame.action).toBe("authenticate");
+    expect(frame.nonce).toHaveLength(24);
+    expect(url).toBe("ws://localhost:21549/api/ws");
+    expect(url).not.toMatch(/[?&](?:hmac|ts|origin|signature|key)=/i);
+
+    const decodeBase64 = (value: string) => Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+    const publicKey = await crypto.subtle.importKey(
+      "raw",
+      decodeBase64(frame.key).buffer as ArrayBuffer,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    const emptyBodyHash = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new Uint8Array()))));
+    expect(frame.body_sha256).toBe(emptyBodyHash);
+    const payload = `${window.location.origin}\n${frame.timestamp}\n${frame.nonce}\nGET\n/api/ws\n${emptyBodyHash}`;
+    await expect(
+      crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        publicKey,
+        decodeBase64(frame.signature).buffer as ArrayBuffer,
+        new TextEncoder().encode(payload)
+      )
+    ).resolves.toBe(true);
+  });
+});
+
 describe("local drive listing pairing errors", () => {
-  beforeEach(() => localStorage.clear());
+  beforeEach(() => {
+    localStorage.clear();
+    companionSession.clearPairing();
+  });
 
   it("does not classify errors from remote connections", () => {
     expect(getLocalDrivePairingErrorKind("remote-connection", new Error("Network Error"))).toBeNull();
   });
 
-  it("prioritizes rejected signatures even when no secret is stored", () => {
+  it("prioritizes rejected signatures when no origin signing key is stored", () => {
     expect(
       getLocalDrivePairingErrorKind("local-drive:c", {
         response: { status: 403, data: { code: "companion_auth_signature_mismatch" } },
@@ -47,10 +102,10 @@ describe("local drive listing pairing errors", () => {
     ).toBe("signature");
   });
 
-  it("requires pairing when the secret is missing or the companion reports a missing pairing", () => {
+  it("requires pairing when the origin key is missing or the Companion reports a missing pairing", async () => {
     expect(getLocalDrivePairingErrorKind("local-drive:c", new Error("Network Error"))).toBe("pairing_required");
 
-    localStorage.setItem("companion_secret", "shared-secret");
+    await companionSession.ensureKeyPair();
     expect(
       getLocalDrivePairingErrorKind("local-drive:c", {
         response: { status: 403, data: { code: "companion_pairing_not_found" } },
@@ -61,21 +116,50 @@ describe("local drive listing pairing errors", () => {
 });
 
 describe("companion request signatures", () => {
-  it("binds method and URL while normalizing query order", async () => {
-    localStorage.setItem("companion_secret", "shared-secret");
-    const clock = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-    try {
-      const first = await companionSession.getSigningHeaders("GET", "http://localhost:21549/api/viewer/root/file?z=2&A=1");
-      const reordered = await companionSession.getSigningHeaders("GET", "http://localhost:21549/api/viewer/root/file?A=1&z=2");
-      const differentPath = await companionSession.getSigningHeaders("GET", "http://localhost:21549/api/viewer/root/download?A=1&z=2");
-      const differentMethod = await companionSession.getSigningHeaders("DELETE", "http://localhost:21549/api/viewer/root/file?A=1&z=2");
-      expect(first["X-Companion-Secret"]).toBe("2213e964861fc8d4db9ae41c96188ce038ed113c0d064d8d6c96c5314c033d33");
-      expect(first["X-Companion-Secret"]).toBe(reordered["X-Companion-Secret"]);
-      expect(first["X-Companion-Secret"]).not.toBe(differentPath["X-Companion-Secret"]);
-      expect(first["X-Companion-Secret"]).not.toBe(differentMethod["X-Companion-Secret"]);
-    } finally {
-      clock.mockRestore();
-    }
+  it("signs origin, method, canonical target, nonce, and exact JSON body with P-256", async () => {
+    const body = JSON.stringify({ name: "file.txt" });
+    const first = await companionSession.getSigningHeaders("GET", "http://localhost:21549/api/viewer/root/file?z=2&A=1", body);
+    expect(first["X-Companion-Key"]).toBeTruthy();
+    expect(first["X-Companion-Signature"]).toBeTruthy();
+    expect(first["X-Companion-Body-SHA256"]).toBeTruthy();
+    expect(first["X-Companion-Nonce"]).toHaveLength(24);
+    expect(Object.keys(first).sort()).toEqual([
+      "X-Companion-Body-SHA256",
+      "X-Companion-Key",
+      "X-Companion-Nonce",
+      "X-Companion-Signature",
+      "X-Companion-Timestamp",
+    ]);
+    expect(localStorage.length).toBe(0);
+
+    const decodeBase64 = (value: string) => Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+    const key = await crypto.subtle.importKey(
+      "raw",
+      decodeBase64(first["X-Companion-Key"]!).buffer,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    );
+    const digest = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)))));
+    expect(first["X-Companion-Body-SHA256"]).toBe(digest);
+    const target = "/api/viewer/root/file?A=1&z=2";
+    const payload = `${window.location.origin}\n${first["X-Companion-Timestamp"]}\n${first["X-Companion-Nonce"]}\nGET\n${target}\n${digest}`;
+    await expect(
+      crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        key,
+        decodeBase64(first["X-Companion-Signature"]!).buffer,
+        new TextEncoder().encode(payload)
+      )
+    ).resolves.toBe(true);
+    await expect(
+      crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        key,
+        decodeBase64(first["X-Companion-Signature"]!).buffer,
+        new TextEncoder().encode(payload.replace("GET", "DELETE"))
+      )
+    ).resolves.toBe(false);
   });
 });
 
@@ -119,6 +203,7 @@ describe("companionService.initiatePairing", () => {
 describe("companionService.confirmPairing", () => {
   beforeEach(() => {
     localStorage.clear();
+    companionSession.clearPairing();
     vi.clearAllMocks();
   });
 
@@ -140,7 +225,7 @@ describe("companionService.confirmPairing", () => {
           },
         },
       })
-      .mockResolvedValueOnce({ data: { secret: "shared-secret" } });
+      .mockResolvedValueOnce({ data: { paired: true } });
 
     await companionService.confirmPairing("pair-1");
 
@@ -150,10 +235,10 @@ describe("companionService.confirmPairing", () => {
       "/pair/confirm",
       expect.objectContaining({
         pairing_id: "pair-1",
-        origin: window.location.origin,
+        public_key: expect.any(String),
       })
     );
-    expect(localStorage.getItem("companion_secret")).toBe("shared-secret");
+    expect(companionSession.getSnapshot().status).toBe("paired");
   });
 
   it("fails immediately for non-retriable confirmation errors", async () => {
@@ -174,12 +259,12 @@ describe("companionService.confirmPairing", () => {
           },
         },
       })
-      .mockResolvedValueOnce({ data: { secret: "shared-secret" } });
+      .mockResolvedValueOnce({ data: { paired: true } });
 
     await companionService.confirmPairing("pair-3");
 
     expect(mockAxiosInstance.post).toHaveBeenCalledTimes(2);
-    expect(localStorage.getItem("companion_secret")).toBe("shared-secret");
+    expect(companionSession.getSnapshot().status).toBe("paired");
   });
 });
 
@@ -206,10 +291,11 @@ describe("companionService.getPairStatus", () => {
 });
 
 describe("companionService shared settings", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     localStorage.clear();
+    companionSession.clearPairing();
     vi.clearAllMocks();
-    localStorage.setItem("companion_secret", "shared-secret");
+    await companionSession.ensureKeyPair();
   });
 
   it.each(["status", "challenge", "redeem"] as const)("keeps backend query options out of the signed %s request", async (operation) => {
@@ -228,11 +314,15 @@ describe("companionService shared settings", () => {
         operation === "status"
           ? mockAxiosInstance.get.mock.calls[0]!
           : [mockAxiosInstance.post.mock.calls[0]![0], mockAxiosInstance.post.mock.calls[0]![2]];
-      expect(signing).toHaveBeenCalledWith(operation === "status" ? "GET" : "POST", `http://localhost:21549/api${path}`);
+      const expectedBody = operation === "redeem" ? JSON.stringify({ version: 1, grant: "opaque-grant" }) : "";
+      expect(signing).toHaveBeenCalledWith(operation === "status" ? "GET" : "POST", `http://localhost:21549/api${path}`, expectedBody);
       expect(config).toEqual({
         headers: expect.objectContaining({
-          "X-Companion-Secret": expect.any(String),
+          "X-Companion-Key": expect.any(String),
+          "X-Companion-Signature": expect.any(String),
           "X-Companion-Timestamp": expect.any(String),
+          "X-Companion-Nonce": expect.any(String),
+          "X-Companion-Body-SHA256": expect.any(String),
         }),
         signal,
       });
@@ -253,27 +343,25 @@ describe("companionService shared settings", () => {
     });
 
     await companionService.redeemSettingsGrant("opaque-grant");
-    expect(mockAxiosInstance.post).toHaveBeenCalledWith(
-      "/settings/redeem",
-      {
-        version: 1,
-        grant: "opaque-grant",
-      },
-      {
-        headers: expect.objectContaining({
-          "X-Companion-Secret": expect.any(String),
-          "X-Companion-Timestamp": expect.any(String),
-        }),
-      }
-    );
+    expect(mockAxiosInstance.post).toHaveBeenCalledWith("/settings/redeem", JSON.stringify({ version: 1, grant: "opaque-grant" }), {
+      headers: expect.objectContaining({
+        "Content-Type": "application/json",
+        "X-Companion-Key": expect.any(String),
+        "X-Companion-Signature": expect.any(String),
+        "X-Companion-Timestamp": expect.any(String),
+        "X-Companion-Nonce": expect.any(String),
+        "X-Companion-Body-SHA256": expect.any(String),
+      }),
+    });
   });
 });
 
 describe("companionService.createArchive", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     localStorage.clear();
+    companionSession.clearPairing();
     vi.clearAllMocks();
-    localStorage.setItem("companion_secret", "shared-secret");
+    await companionSession.ensureKeyPair();
   });
 
   it("forwards an abort signal for direct local archive creation", async () => {
@@ -286,11 +374,15 @@ describe("companionService.createArchive", () => {
 
     expect(mockAxiosInstance.post).toHaveBeenCalledWith(
       "/browse/c/archive",
-      { source_paths: ["source.txt"], target_path: "archive.zip" },
+      JSON.stringify({ source_paths: ["source.txt"], target_path: "archive.zip" }),
       {
         headers: expect.objectContaining({
-          "X-Companion-Secret": expect.any(String),
+          "Content-Type": "application/json",
+          "X-Companion-Key": expect.any(String),
+          "X-Companion-Signature": expect.any(String),
           "X-Companion-Timestamp": expect.any(String),
+          "X-Companion-Nonce": expect.any(String),
+          "X-Companion-Body-SHA256": expect.any(String),
         }),
         signal: controller.signal,
       }

@@ -159,8 +159,11 @@ fn build_router(state: Arc<AppState>) -> Router {
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             header::ORIGIN,
-            header::HeaderName::from_static("x-companion-secret"),
+            header::HeaderName::from_static("x-companion-key"),
+            header::HeaderName::from_static("x-companion-signature"),
             header::HeaderName::from_static("x-companion-timestamp"),
+            header::HeaderName::from_static("x-companion-nonce"),
+            header::HeaderName::from_static("x-companion-body-sha256"),
         ]);
 
     let public_routes = Router::new()
@@ -173,6 +176,12 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/pair/initiate", axum::routing::post(handlers::pair_initiate))
         .route("/api/pair/confirm", axum::routing::post(handlers::pair_confirm))
         .route("/api/pair/cancel", axum::routing::post(handlers::pair_cancel));
+
+    let viewer_ticket_routes = Router::new()
+        .route("/api/viewer/tickets", axum::routing::post(handlers::create_viewer_ticket))
+        .layer(axum::middleware::from_fn_with_state(state.pairing.clone(), auth::require_auth))
+        .layer(axum::middleware::from_fn(auth::viewer_ticket_response_headers))
+        .layer(axum::Extension(state.auth.viewer_tickets.clone()));
 
     let authenticated_routes = Router::new()
         .route("/api/settings", axum::routing::get(handlers::companion_settings_status))
@@ -280,8 +289,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         )
         .layer(axum::middleware::from_fn_with_state(state.pairing.clone(), auth::require_auth));
 
-    // Viewer routes support both header-based and query-param auth so that
-    // URLs can be used directly in <img src> / <iframe> attributes.
+    // Viewer routes accept signed ECDSA headers or a scoped one-use ticket.
     let viewer_routes = Router::new()
         .route("/api/viewer/{drive}/file", axum::routing::get(handlers::viewer_file))
         .route("/api/viewer/{drive}/download", axum::routing::get(handlers::viewer_download))
@@ -289,13 +297,20 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/api/viewer/{drive}/archive/v2/member",
             axum::routing::get(handlers::viewer_v2_archive_member),
         )
-        .layer(axum::middleware::from_fn_with_state(state.clone(), auth::require_auth_or_query));
+        .layer(axum::middleware::from_fn_with_state(
+            auth::ViewerAuthState {
+                pairing: state.pairing.clone(),
+                tickets: state.auth.viewer_tickets.clone(),
+            },
+            auth::require_viewer_auth,
+        ));
 
     // WebSocket route — uses query-param auth (browser WS API has no custom headers).
     let ws_routes = Router::new().route("/api/ws", axum::routing::get(handlers::ws_upgrade));
 
     let router = Router::new()
         .merge(public_routes)
+        .merge(viewer_ticket_routes)
         .merge(authenticated_routes)
         .merge(viewer_routes)
         .merge(ws_routes)

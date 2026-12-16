@@ -19,12 +19,19 @@ type RecentHistoryKind = "files" | "directories";
 
 export function FileBrowserSettings() {
   const includeDotDirectoriesSetting = useCurrentUserSetting("browser.quick_nav_include_dot_directories");
+  const liveDirectoryUpdatesSetting = useCurrentUserSetting("browser.live_directory_updates");
+  const selectedConnectionSetting = useCurrentUserSetting("browser.selected_connection_id");
   const shortcutHintVisibilitySetting = useCurrentUserSetting("browser.quick_bar_shortcut_hint_visibility");
   const touchFriendlyFileSelectionSetting = useCurrentUserSetting("browser.touch_friendly_file_selection");
   const restoreIncludeDotDirectoriesFocus = useRestoreFocusAfterPending(includeDotDirectoriesSetting.pending);
+  const restoreLiveDirectoryUpdatesFocus = useRestoreFocusAfterPending(liveDirectoryUpdatesSetting.pending);
   const restoreShortcutHintVisibilityFocus = useRestoreFocusAfterPending(shortcutHintVisibilitySetting.pending);
   const restoreTouchFriendlyFileSelectionFocus = useRestoreFocusAfterPending(touchFriendlyFileSelectionSetting.pending);
   const includeDotDirectories = includeDotDirectoriesSetting.confirmedValue ?? false;
+  const selectedConnectionId = selectedConnectionSetting.confirmedValue;
+  const liveDirectoryUpdatesEnabled = selectedConnectionId
+    ? liveDirectoryUpdatesSetting.confirmedValue?.[selectedConnectionId] !== false
+    : true;
   const shortcutHintVisibility = shortcutHintVisibilitySetting.confirmedValue ?? "auto";
   const touchFriendlyFileSelection = touchFriendlyFileSelectionSetting.confirmedValue ?? "auto";
   const { t } = useTranslation();
@@ -142,6 +149,47 @@ export function FileBrowserSettings() {
           {shortcutHintVisibilitySetting.error ?? t("settings.fileBrowserPage.shortcutHintsDescription")}
         </SettingsFieldHelp>
       </SettingsGroup>
+      {selectedConnectionId ? (
+        <SettingsGroup title={t("settings.fileBrowserPage.liveDirectoryUpdatesTitle")} sx={{ mb: 3 }}>
+          <FormControlLabel
+            control={
+              <Checkbox
+                checked={liveDirectoryUpdatesEnabled}
+                disabled={!liveDirectoryUpdatesSetting.confirmedValue || liveDirectoryUpdatesSetting.pending}
+                slotProps={{ input: { "aria-label": t("settings.fileBrowserPage.liveDirectoryUpdatesLabel") } }}
+                onFocus={() => restoreLiveDirectoryUpdatesFocus()}
+                onChange={(event) => {
+                  const nextPreferences = { ...(liveDirectoryUpdatesSetting.confirmedValue ?? {}) };
+                  if (event.target.checked) delete nextPreferences[selectedConnectionId];
+                  else nextPreferences[selectedConnectionId] = false;
+                  liveDirectoryUpdatesSetting.clearError();
+                  void liveDirectoryUpdatesSetting.commit(nextPreferences).catch(() => undefined);
+                }}
+              />
+            }
+            label={
+              <Box sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+                {t("settings.fileBrowserPage.liveDirectoryUpdatesLabel")}
+                <Box sx={{ width: 24, height: 24, flex: "0 0 24px" }}>
+                  <SettingSaveStatus
+                    pending={liveDirectoryUpdatesSetting.pending}
+                    saved={liveDirectoryUpdatesSetting.saved}
+                    savingLabel={t("settings.saveStatus.saving")}
+                    savedLabel={t("settings.saveStatus.saved")}
+                  />
+                </Box>
+              </Box>
+            }
+            sx={{ m: 0 }}
+          />
+          <SettingsFieldHelp sx={{ maxWidth: 640, color: liveDirectoryUpdatesSetting.error ? "error.main" : undefined }}>
+            {liveDirectoryUpdatesSetting.error ?? t("settings.fileBrowserPage.liveDirectoryUpdatesDescription")}
+          </SettingsFieldHelp>
+          <SettingsFieldHelp>
+            {t("settings.fileBrowserPage.liveDirectoryUpdatesConnection", { connectionId: selectedConnectionId })}
+          </SettingsFieldHelp>
+        </SettingsGroup>
+      ) : null}
       <SettingsGroup title={t("settings.fileBrowserPage.fileSelectionTitle")} sx={{ mb: 3 }}>
         <FormControl size="small" sx={{ alignSelf: "flex-start", minWidth: 260 }}>
           <InputLabel id="touch-friendly-file-selection-label">{t("settings.fileBrowserPage.touchFriendlyFileSelectionLabel")}</InputLabel>

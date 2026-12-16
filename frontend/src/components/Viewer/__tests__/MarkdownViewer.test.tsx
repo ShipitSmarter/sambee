@@ -2160,6 +2160,7 @@ describe("MarkdownViewer", () => {
   it("resumes local Markdown editing after Save detects an expired lock without writing again", async () => {
     vi.spyOn(apiService, "getFileContent").mockResolvedValue("# Readme\n");
     vi.spyOn(apiService, "supportsEditLocks").mockReturnValue(true);
+    vi.spyOn(apiService, "saveTextFile").mockResolvedValue();
     const write = vi.spyOn(apiService, "writeTextWithEditLock").mockRejectedValueOnce(new ExpiredEditLockError());
     renderViewerWithProps({ connectionId: "local-drive:c" });
     await screen.findByText("Readme");

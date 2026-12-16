@@ -10,6 +10,10 @@ const DEFAULT_TEXT_EDITOR_MAX_FILE_SIZE_BYTES = 52_428_800;
 const QUICK_BAR_KEYBOARD_EVIDENCE_SESSION_STORAGE_KEY = "quick-bar-keyboard-evidence";
 const KEYBOARD_MODIFIER_KEYS = new Set(["Alt", "AltGraph", "CapsLock", "Control", "Meta", "NumLock", "ScrollLock", "Shift"]);
 
+export function shouldApplyLiveDirectoryChange(connectionId: string, liveDirectoryUpdates: Record<string, boolean> | undefined): boolean {
+  return liveDirectoryUpdates?.[connectionId] !== false;
+}
+
 export function useTextEditorWordWrapPreference(fallbackValue: boolean): [boolean, (value: boolean) => void] {
   const setting = useCurrentUserSetting("text_editor.word_wrap_enabled");
   const [candidate, setCandidate] = useState<boolean | null>(null);

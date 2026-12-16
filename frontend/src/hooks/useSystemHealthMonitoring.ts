@@ -5,7 +5,7 @@ import api from "../services/api";
 import { authSession } from "../services/authSession";
 import { isLocalDrive } from "../services/backendRouter";
 import companionService, {
-  hasStoredSecret,
+  hasStoredPairingKey,
   isCompanionCapacityUnsupported,
   isCompanionPairingRejected,
   isCompanionTimestampRejected,
@@ -473,7 +473,7 @@ export function useSystemHealthMonitoring({
       },
       () => Math.min(interval(), hostRefreshIn)
     );
-    const samePairing = () => companionRevision === getCompanionRevision() && hasStoredSecret();
+    const samePairing = () => companionRevision === getCompanionRevision() && hasStoredPairingKey();
     const canReadLocal = () => canRead() && requiresCompanion && !noLocalAccess && !companionUnsupported && samePairing();
     const localPoll = createHealthPoll(async (signal) => {
       try {

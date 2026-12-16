@@ -121,7 +121,7 @@ class CompanionSettingsSynchronizer {
       () => window.removeEventListener("online", reconnect),
       () => window.removeEventListener("languagechange", reconnect),
       companionSession.subscribe(() => {
-        if (companionSession.hasSecret()) this.request();
+        if (companionSession.hasSigningKey()) this.request();
         else {
           this.cancel();
           this.publish({ phase: "defaults_active", status: null, message: null, sections: {} });
@@ -206,7 +206,9 @@ class CompanionSettingsSynchronizer {
   }
 
   private async run(): Promise<void> {
-    if (!this.running || this.blocked || this.controller || !companionSession.hasSecret() || document.visibilityState !== "visible") return;
+    if (!this.running || this.blocked || this.controller || !companionSession.hasSigningKey() || document.visibilityState !== "visible") {
+      return;
+    }
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     const controller = new AbortController();

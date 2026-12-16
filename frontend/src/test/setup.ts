@@ -1,6 +1,7 @@
-import { beforeEach, expect, onTestFinished } from "vitest";
+import { beforeEach, expect, onTestFinished, vi } from "vitest";
 
 beforeEach(() => {
+  vi.stubGlobal("isSecureContext", true);
   const consoleError = console.error;
   const consoleWarn = console.warn;
   const unexpectedWarnings: string[] = [];

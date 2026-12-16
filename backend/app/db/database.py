@@ -51,7 +51,7 @@ else:
 #
 # set_sqlite_pragma
 #
-@event.listens_for(Engine, "connect")
+@event.listens_for(engine, "connect")
 def set_sqlite_pragma(dbapi_conn: Any, connection_record: Any) -> None:
     """Configure SQLite connection for better concurrency and performance."""
 

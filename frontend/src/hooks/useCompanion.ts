@@ -15,7 +15,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import companionService, {
   type DriveInfo,
   getCompanionAuthProtocolStatus,
-  hasStoredSecret,
+  hasStoredPairingKey,
   isCompanionPairingRejected,
 } from "../services/companion";
 import { companionSession } from "../services/companionSession";
@@ -32,7 +32,7 @@ export type CompanionStatus =
   | "unpaired"
   /** A pairing is in progress and waiting for local approval in the companion. */
   | "pending_local_approval"
-  /** The companion still recognizes this origin, but the browser secret is missing or invalid. */
+  /** The companion still recognizes this origin, but the browser signing key is missing or invalid. */
   | "needs_repair"
   /** Companion uses an incompatible authentication protocol. */
   | "update_required"
@@ -90,7 +90,7 @@ export function useCompanion(): UseCompanionResult {
     if (detectionRef.current) return detectionRef.current;
     const transientFailure = () => {
       if (!mountedRef.current) return;
-      const hasPairing = hasStoredSecret();
+      const hasPairing = hasStoredPairingKey();
       setStatus((current) => (current === "paired" && hasPairing ? current : hasPairing ? "reconnecting" : "unavailable"));
       if (hasPairing) setRetryCount((count) => count + 1);
     };
@@ -113,7 +113,7 @@ export function useCompanion(): UseCompanionResult {
           return;
         }
 
-        const storedSecret = hasStoredSecret();
+        const hasSigningKey = hasStoredPairingKey();
         const pairStatus = await companionService.getPairStatus();
         if (!mountedRef.current) return;
         const currentOriginPaired = pairStatus.status === "paired";
@@ -125,10 +125,10 @@ export function useCompanion(): UseCompanionResult {
           return;
         }
 
-        // Companion is reachable and the browser already has a shared secret.
+        // Companion is reachable and the browser holds its origin-specific signing key.
         // Even if the companion's health flag is stale, a successful authenticated
         // drive fetch proves the pairing is still valid.
-        if (storedSecret && currentOriginPaired) {
+        if (hasSigningKey && currentOriginPaired) {
           try {
             const driveList = await companionService.getDrives().catch((error: unknown) => {
               if (!isCompanionPairingRejected(error)) throw error;
@@ -235,7 +235,7 @@ export function useCompanion(): UseCompanionResult {
   }, []);
 
   /**
-   * Complete pairing — stores the shared secret and refreshes drives.
+   * Complete pairing — stores the origin-bound browser signing key and refreshes drives.
    */
   const confirmPairing = useCallback(
     async (pairingId: string) => {

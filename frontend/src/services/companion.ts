@@ -3,13 +3,13 @@
  *
  * Handles:
  * - Health checks and companion detection
- * - HMAC-SHA256 authentication for companion requests
- * - Pairing protocol (initiate / confirm)
+ * - ECDSA P-256 authentication for protected HTTP requests
+ * - One-use origin-bound public-key pairing
  * - Drive enumeration
  * - Browse operations (list, info)
  *
- * The companion runs on localhost:21549 and uses HMAC-authenticated
- * requests rather than JWT tokens.
+ * The companion runs on localhost:21549 and verifies origin-bound ECDSA
+ * signatures rather than backend JWT tokens.
  */
 
 import axios, { type AxiosInstance } from "axios";
@@ -23,7 +23,7 @@ import { logger } from "./logger";
 
 /** The base URL for the companion's local API server. */
 export const COMPANION_BASE_URL = "http://localhost:21549/api";
-export const COMPANION_AUTH_PROTOCOL_VERSION = 2;
+export const COMPANION_AUTH_PROTOCOL_VERSION = 3;
 const COMPANION_AUTH_SIGNATURE_MISMATCH_CODE = "companion_auth_signature_mismatch";
 const COMPANION_BROWSER_UPDATE_REQUIRED_CODE = "companion_browser_update_required";
 const COMPANION_PAIRING_NOT_FOUND_CODE = "companion_pairing_not_found";
@@ -127,12 +127,12 @@ interface PairInitiateResponse {
 
 interface PairInitiateRequest {
   nonce_browser: string;
-  origin?: string;
+  public_key: string;
 }
 
 /** Pairing confirmation response from the companion. */
 interface PairConfirmResponse {
-  secret: string;
+  paired: true;
 }
 
 interface CompanionApiErrorResponse {
@@ -184,21 +184,16 @@ function isWaitingForCompanionConfirmation(error: unknown): boolean {
   );
 }
 
-// ── Secret Persistence ──────────────────────────────────────────────────────
+// ── Origin-scoped browser key lifecycle ──────────────────────────────────────
 
-/** Store the pairing secret. */
-function storeSecret(secret: string): void {
-  companionSession.storeSecret(secret);
-}
-
-/** Remove the stored pairing secret. */
-export function clearStoredSecret(): void {
+/** Delete the current origin's non-exportable browser signing key. */
+export function clearStoredPairingKey(): void {
   companionSession.clearPairing();
 }
 
-/** Check if we have a stored pairing secret. */
-export function hasStoredSecret(): boolean {
-  return companionSession.hasSecret();
+/** Return true when this origin has a loaded browser signing key. */
+export function hasStoredPairingKey(): boolean {
+  return companionSession.hasSigningKey();
 }
 
 // ── CompanionService ─────────────────────────────────────────────────────────
@@ -228,14 +223,9 @@ class CompanionService {
 
   // ── Auth Header Construction ─────────────────────────────────────────────
 
-  /**
-   * Build the HMAC auth headers required by non-public companion endpoints.
-   *
-   * Returns an object with `X-Companion-Secret` (HMAC digest) and
-   * `X-Companion-Timestamp` headers.
-   */
-  private async buildAuthHeaders(method: string, path: string): Promise<Record<string, string>> {
-    return companionSession.getSigningHeaders(method, `${COMPANION_BASE_URL}${path}`);
+  /** Build ECDSA headers bound to the exact serialized request body. */
+  private async buildAuthHeaders(method: string, path: string, body = ""): Promise<Record<string, string>> {
+    return companionSession.getSigningHeaders(method, `${COMPANION_BASE_URL}${path}`, body);
   }
 
   // ── Health ───────────────────────────────────────────────────────────────
@@ -274,9 +264,10 @@ class CompanionService {
     nonceBrowser: string;
   }> {
     const nonceBrowser = generateNonce();
+    const publicKey = await companionSession.preparePairing();
     const requestBody: PairInitiateRequest = {
       nonce_browser: nonceBrowser,
-      origin: window.location.origin || undefined,
+      public_key: publicKey,
     };
 
     const response = await this.client.post<PairInitiateResponse>("/pair/initiate", requestBody);
@@ -296,21 +287,23 @@ class CompanionService {
   /**
    * Confirm a pairing after both sides have verified the code.
    *
-   * Receives and stores the shared secret.
+   * Registers the browser's origin-scoped public key with the Companion.
    */
   async confirmPairing(pairingId: string): Promise<void> {
     const deadline = Date.now() + PAIR_CONFIRM_MAX_WAIT_MS;
 
     while (true) {
       try {
+        const publicKey = await companionSession.getPublicKey();
         const response = await this.client.post<PairConfirmResponse>("/pair/confirm", {
           pairing_id: pairingId,
-          origin: window.location.origin || undefined,
+          public_key: publicKey,
         });
 
-        storeSecret(response.data.secret);
+        if (!response.data.paired) throw new Error("Companion did not confirm the browser key");
+        await companionSession.storePairing();
         notifyCompanionSettingsChanged(true);
-        logger.info("Pairing confirmed — secret stored", {}, "companion");
+        logger.info("Pairing confirmed", {}, "companion");
         return;
       } catch (error) {
         if (!isWaitingForCompanionConfirmation(error) || Date.now() >= deadline) {
@@ -369,13 +362,13 @@ class CompanionService {
   }
 
   async redeemSettingsGrant(grant: string, options?: { signal?: AbortSignal }): Promise<CompanionSettingsStatus> {
-    const headers = await this.buildAuthHeaders("POST", "/settings/redeem");
+    const body = JSON.stringify({ version: COMPANION_SETTINGS_VERSION, grant });
+    const headers = await this.buildAuthHeaders("POST", "/settings/redeem", body);
     return (
-      await this.client.post<CompanionSettingsStatus>(
-        "/settings/redeem",
-        { version: COMPANION_SETTINGS_VERSION, grant },
-        { headers, ...(options?.signal ? { signal: options.signal } : {}) }
-      )
+      await this.client.post<CompanionSettingsStatus>("/settings/redeem", body, {
+        headers: { ...headers, "Content-Type": "application/json" },
+        ...(options?.signal ? { signal: options.signal } : {}),
+      })
     ).data;
   }
 
@@ -384,7 +377,7 @@ class CompanionService {
   /**
    * Enumerate all accessible drives/volumes.
    *
-   * Requires an active pairing (HMAC auth).
+   * Requires an active origin-specific ECDSA pairing.
    */
   async getDrives(): Promise<DriveInfo[]> {
     const headers = await this.buildAuthHeaders("GET", "/drives");
@@ -438,12 +431,12 @@ class CompanionService {
     targetPath: string,
     signal?: AbortSignal
   ): Promise<CompanionArchiveCreationResult> {
-    const headers = await this.buildAuthHeaders("POST", `/browse/${driveId}/archive`);
-    const response = await this.client.post<CompanionArchiveCreationResult>(
-      `/browse/${driveId}/archive`,
-      { source_paths: sourcePaths, target_path: targetPath },
-      { headers, signal }
-    );
+    const body = JSON.stringify({ source_paths: sourcePaths, target_path: targetPath });
+    const headers = await this.buildAuthHeaders("POST", `/browse/${driveId}/archive`, body);
+    const response = await this.client.post<CompanionArchiveCreationResult>(`/browse/${driveId}/archive`, body, {
+      headers: { ...headers, "Content-Type": "application/json" },
+      signal,
+    });
     return response.data;
   }
 }
@@ -453,17 +446,17 @@ export default companionService;
 
 // ── WebSocket helpers ────────────────────────────────────────────────────────
 
-/**
- * Build an authenticated WebSocket URL for the companion.
- *
- * The browser WebSocket API does not support custom headers, so HMAC
- * credentials are passed as query parameters on the upgrade request.
- * Returns `null` if no pairing secret is stored.
- */
+/** Build a credential-free Companion WebSocket URL. */
 export async function buildCompanionWsUrl(): Promise<string | null> {
-  if (!companionSession.hasSecret()) return null;
+  if (!hasStoredPairingKey()) return null;
+  const url = new URL(`${COMPANION_BASE_URL}/ws`);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.search = "";
+  url.hash = "";
+  return url.href;
+}
 
-  // Derive ws:// URL from the HTTP base URL
-  const wsBase = COMPANION_BASE_URL.replace(/^http/, "ws");
-  return `${wsBase}/ws?${await companionSession.getSignedQuery("GET", `${COMPANION_BASE_URL}/ws`)}`;
+/** Build the first-frame ECDSA authentication message for the Companion socket. */
+export async function buildCompanionWsAuthFrame(): Promise<string> {
+  return companionSession.buildWebSocketAuthFrame(`${COMPANION_BASE_URL}/ws`);
 }

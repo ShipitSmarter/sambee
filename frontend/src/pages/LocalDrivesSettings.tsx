@@ -8,7 +8,7 @@ import RefreshIcon from "@mui/icons-material/Refresh";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import UsbIcon from "@mui/icons-material/Usb";
 import { alpha, Box, Button, Stack, Typography } from "@mui/material";
-import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { CompactBadge as Chip } from "../components/CompactBadge";
 import CompanionPairingDialog from "../components/FileBrowser/CompanionPairingDialog";
 import { FormRow, FormSurface } from "../components/Form/FormLayout";
@@ -31,8 +31,8 @@ import {
   SETTINGS_DATA_CACHE_KEYS,
 } from "../components/Settings/settingsDataSources";
 import { useCachedAsyncData } from "../hooks/useCachedAsyncData";
-import companionService, { clearStoredSecret, hasStoredSecret, isCompanionAuthSignatureMismatch } from "../services/companion";
-import { canSignCompanionRequests } from "../services/companionSession";
+import companionService, { clearStoredPairingKey, hasStoredPairingKey, isCompanionAuthSignatureMismatch } from "../services/companion";
+import { canSignCompanionRequests, getCompanionKeyPersistenceStatus, subscribeToCompanionSession } from "../services/companionSession";
 import { logger } from "../services/logger";
 import type { CompanionDownloadPlatform } from "../types";
 
@@ -133,6 +133,7 @@ const EMPTY_LOCAL_DRIVES_STATE: LocalDrivesSettingsData = {
 export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sectionTitle, sectionDescription }: LocalDrivesSettingsProps) {
   const companionUnsupportedOnCurrentDevice = useMemo(() => isUnsupportedMobileCompanionPlatform(), []);
   const companionSigningAvailable = canSignCompanionRequests();
+  const keyPersistenceStatus = useSyncExternalStore(subscribeToCompanionSession, getCompanionKeyPersistenceStatus);
   const [testing, setTesting] = useState(false);
   const [showPairedDownloads, setShowPairedDownloads] = useState(false);
   const [pairingTestResult, setPairingTestResult] = useState<PairingTestResult | null>(null);
@@ -145,7 +146,7 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
   });
 
   const currentOrigin = window.location.origin;
-  const browserHasStoredSecret = hasStoredSecret();
+  const browserHasStoredPairingKey = hasStoredPairingKey();
   const currentPlatform = useMemo(() => detectCurrentPlatform(), []);
   const {
     data: cachedState,
@@ -260,7 +261,7 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
 
     try {
       await companionService.unpairCurrentOrigin();
-      clearStoredSecret();
+      clearStoredPairingKey();
       await refresh();
       onConnectionsChanged?.();
       showNotification(LOCAL_DRIVES_PAGE_COPY.pairingRemoved, "success");
@@ -295,7 +296,7 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
     }
 
     if (state.currentPairStatus?.status === "paired") {
-      if (!browserHasStoredSecret || state.pairingVerified === false || pairingTestResult?.authMismatch) return "needs_repair";
+      if (!browserHasStoredPairingKey || state.pairingVerified === false || pairingTestResult?.authMismatch) return "needs_repair";
       if (state.pairingVerified !== true || pairingTestResult?.severity === "error") return "verification_unavailable";
       return "paired";
     }
@@ -303,7 +304,7 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
     return "unpaired";
   }, [
     companionSigningAvailable,
-    browserHasStoredSecret,
+    browserHasStoredPairingKey,
     pairingTestResult,
     state.authProtocolStatus,
     state.companionAvailable,
@@ -446,7 +447,10 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
   const shouldShowPairingSection =
     showStatusContent && !loading && ["unpaired", "pending_local_approval", "needs_repair"].includes(viewState);
   const shouldShowVerificationSection =
-    showStatusContent && !loading && browserHasStoredSecret && ["paired", "needs_repair", "verification_unavailable"].includes(viewState);
+    showStatusContent &&
+    !loading &&
+    browserHasStoredPairingKey &&
+    ["paired", "needs_repair", "verification_unavailable"].includes(viewState);
 
   return (
     <SettingsPage
@@ -485,6 +489,14 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
                     )}
                   </Box>
 
+                  {state.currentPairStatus?.status === "paired" &&
+                    browserHasStoredPairingKey &&
+                    keyPersistenceStatus === "session-only" && (
+                      <SettingsInlineAlert role="alert" severity="warning" sx={{ mb: 0 }}>
+                        {LOCAL_DRIVES_PAGE_COPY.sessionOnlyPairingWarning}
+                      </SettingsInlineAlert>
+                    )}
+
                   {viewState !== "secure_context_required" && (
                     <Stack spacing={1}>
                       {statusChecklist.map((item) => (
@@ -501,7 +513,7 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
                       ))}
                     </Stack>
                   )}
-                  {viewState === "verification_unavailable" && !browserHasStoredSecret && (
+                  {viewState === "verification_unavailable" && !browserHasStoredPairingKey && (
                     <Button
                       variant="outlined"
                       startIcon={<RefreshIcon />}
@@ -628,7 +640,7 @@ export function LocalDrivesSettings({ isAdmin = false, onConnectionsChanged, sec
                         : LOCAL_DRIVES_PAGE_COPY.pairingSectionRequired}
                   </Typography>
                   <Box sx={actionControlSx}>
-                    {viewState === "needs_repair" && browserHasStoredSecret && (
+                    {viewState === "needs_repair" && browserHasStoredPairingKey && (
                       <Button
                         variant="outlined"
                         startIcon={<RestartAltIcon />}
