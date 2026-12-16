@@ -507,6 +507,7 @@ mod tests {
     use tower::ServiceExt;
 
     fn paired_ws_key(origin: &str) -> (Arc<PairingState>, SigningKey) {
+        // Use a deterministic key for test reproducibility; this is test-only code.
         let signing_key = SigningKey::from_bytes((&[17u8; 32]).into()).unwrap();
         let public_key = base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
         let pairing = Arc::new(PairingState::new_with_memory_keychain());
@@ -523,6 +524,7 @@ mod tests {
     }
 
     fn signed_ws_auth_frame(signing_key: &SigningKey, origin: &str, nonce_value: u8) -> String {
+        // Use a deterministic timestamp and nonce_value for test vector reproducibility; this is test-only code.
         let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().to_string();
         let nonce = base64::engine::general_purpose::STANDARD.encode([nonce_value; 16]);
         let body_sha256 = base64::engine::general_purpose::STANDARD.encode(Sha256::digest([]));

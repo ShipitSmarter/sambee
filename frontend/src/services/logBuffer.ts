@@ -5,6 +5,8 @@
  * then triggers flush to send them to the backend.
  */
 
+import { randomUuid } from "../utils/randomUuid";
+
 export interface LogEntry {
   timestamp: number;
   level: string;
@@ -158,10 +160,11 @@ export class LogBuffer {
   }
 
   /**
-   * Generate a unique session ID
+   * Generate a unique session ID using secure random values.
    */
   private generateSessionId(): string {
-    return `${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
+    // Use randomUuid() instead of Math.random() for cryptographically secure values.
+    return `${Date.now()}-${randomUuid().slice(0, 8)}`;
   }
 
   /**
