@@ -116,6 +116,8 @@ function setFieldValue(settings: CurrentUserSettings, update: CurrentUserSetting
       return { ...settings, browser: { ...settings.browser, pane_mode: update.value } };
     case "browser.selected_connection_id":
       return { ...settings, browser: { ...settings.browser, selected_connection_id: update.value } };
+    case "browser.live_directory_updates":
+      return { ...settings, browser: { ...settings.browser, live_directory_updates: update.value } };
     case "browser.viewer_associations":
       return { ...settings, browser: { ...settings.browser, viewer_associations: update.value } };
     case "text_editor.max_file_size_bytes":

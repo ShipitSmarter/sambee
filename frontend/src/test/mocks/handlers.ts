@@ -77,6 +77,7 @@ let currentUserSettingsResponse: CurrentUserSettings = {
     file_browser_view_mode: "list",
     pane_mode: "single",
     selected_connection_id: null,
+    live_directory_updates: {},
     viewer_associations: {},
   },
   text_editor: {

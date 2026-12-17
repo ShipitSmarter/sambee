@@ -20,6 +20,7 @@ export function createMockCurrentUserSettings(overrides: Partial<CurrentUserSett
       file_browser_view_mode: "list",
       pane_mode: "single",
       selected_connection_id: null,
+      live_directory_updates: {},
       viewer_associations: {},
     },
     text_editor: { max_file_size_bytes: 52428800, word_wrap_enabled: null },
@@ -95,6 +96,7 @@ export function setupSuccessfulApiMocks(api: ApiMock): void {
       file_browser_view_mode: "list",
       pane_mode: "single",
       selected_connection_id: null,
+      live_directory_updates: {},
       viewer_associations: {},
     },
     text_editor: {
@@ -205,6 +207,7 @@ export function setupNavigationApiMocks(api: ApiMock): void {
     browser: {
       quick_nav_include_dot_directories: false,
       quick_bar_shortcut_hint_visibility: "auto",
+      live_directory_updates: {},
       touch_friendly_file_selection: "auto",
       file_browser_view_mode: "list",
       pane_mode: "single",

@@ -191,8 +191,8 @@ export function SmbSettings({ dialogSafeHeader = false }: SmbSettingsProps) {
               }}
               onBlur={() => void persistField({ field: "domain_controller_primary", value: primaryDomainController.trim() })}
               disabled={persistence.isPending("domain_controller_primary")}
-              error={Boolean(persistence.fieldErrors.domain_controller_primary)}
-              helperText={persistence.fieldErrors.domain_controller_primary ?? t("settings.smbSettings.helper.domainController")}
+              error={Boolean(persistence.fieldErrors["domain_controller_primary"])}
+              helperText={persistence.fieldErrors["domain_controller_primary"] ?? t("settings.smbSettings.helper.domainController")}
               slotProps={{ htmlInput: { maxLength: 253 }, input: { endAdornment: getStatusAdornment("domain_controller_primary") } }}
             />
             <TextField
@@ -205,8 +205,8 @@ export function SmbSettings({ dialogSafeHeader = false }: SmbSettingsProps) {
               }}
               onBlur={() => void persistField({ field: "domain_controller_secondary", value: secondaryDomainController.trim() })}
               disabled={persistence.isPending("domain_controller_secondary")}
-              error={Boolean(persistence.fieldErrors.domain_controller_secondary)}
-              helperText={persistence.fieldErrors.domain_controller_secondary ?? t("settings.smbSettings.helper.domainController")}
+              error={Boolean(persistence.fieldErrors["domain_controller_secondary"])}
+              helperText={persistence.fieldErrors["domain_controller_secondary"] ?? t("settings.smbSettings.helper.domainController")}
               slotProps={{ htmlInput: { maxLength: 253 }, input: { endAdornment: getStatusAdornment("domain_controller_secondary") } }}
             />
           </SettingsGroup>
