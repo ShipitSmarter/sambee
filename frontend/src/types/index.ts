@@ -402,6 +402,8 @@ export interface SmbPolicySettings {
 export interface SmbSettings {
   read_chunk_size_bytes: IntegerSystemSetting;
   policy: SmbPolicySettings;
+  domain_controller_primary: string;
+  domain_controller_secondary: string;
   require_signing: boolean;
   require_encryption: boolean;
 }
@@ -410,7 +412,9 @@ export type SmbSettingsUpdate =
   | { field: "read_chunk_size_bytes"; value: number }
   | { field: "authentication_mode"; value: SmbAuthenticationMode }
   | { field: "encryption_mode"; value: SmbEncryptionMode }
-  | { field: "connection_timeout_seconds"; value: number };
+  | { field: "connection_timeout_seconds"; value: number }
+  | { field: "domain_controller_primary"; value: string }
+  | { field: "domain_controller_secondary"; value: string };
 
 export interface AboutSettings {
   version: string;
@@ -452,6 +456,7 @@ export interface CurrentUserSettings {
     pane_mode: "single" | "dual";
     selected_connection_id: string | null;
     viewer_associations: Record<string, string>;
+    live_directory_updates: Record<string, boolean>;
   };
   text_editor: {
     max_file_size_bytes: number;
@@ -472,6 +477,7 @@ export type CurrentUserSettingsUpdate =
   | { field: "browser.pane_mode"; value: "single" | "dual" }
   | { field: "browser.selected_connection_id"; value: string | null }
   | { field: "browser.viewer_associations"; value: Record<string, string> }
+  | { field: "browser.live_directory_updates"; value: Record<string, boolean> }
   | { field: "text_editor.max_file_size_bytes"; value: number }
   | { field: "text_editor.word_wrap_enabled"; value: boolean | null };
 
