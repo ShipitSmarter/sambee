@@ -4,6 +4,7 @@ import type { UseCompanionResult } from "../../hooks/useCompanion";
 import api from "../../services/api";
 import { authSession } from "../../services/authSession";
 import { getBackendAvailabilitySnapshot, resetBackendAvailabilityForTests } from "../../services/backendAvailability";
+import { companionSession } from "../../services/companionSession";
 import { logger } from "../../services/logger";
 import { createMockAuthToken } from "../../test/fixtures/users";
 import { type ApiMock, setupSuccessfulApiMocks } from "../../test/helpers";
@@ -12,6 +13,7 @@ import { renderBrowserAndFlush } from "./FileBrowser.test.utils";
 
 const mockUseCompanion = vi.fn<() => UseCompanionResult>();
 const mockBuildCompanionWsUrl = vi.fn<() => Promise<string | null>>();
+const mockBuildCompanionWsAuthFrame = vi.fn<() => Promise<string>>();
 const mockCopyMoveDialog = vi.fn();
 const SUBSCRIPTION_ACK_TIMEOUT_MS = 30_000;
 
@@ -78,6 +80,12 @@ const parseSentMessages = (socket: InspectableWebSocket | undefined) =>
       })
     : [];
 
+async function acknowledgeCompanionAuthentication(socket: InspectableWebSocket | undefined) {
+  await waitFor(() => expect(socket?.sentMessages.length).toBeGreaterThan(0));
+  expect(JSON.parse(requireTestValue(socket?.sentMessages[0])).action).toBe("authenticate");
+  act(() => socket?.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "authenticated" }) })));
+}
+
 const isServerSocket = (socket: InspectableWebSocket) => socket.url.includes("token=fake-token");
 const isCompanionSocket = (socket: InspectableWebSocket) => socket.url.includes("21549");
 
@@ -102,7 +110,10 @@ const buildDefaultCompanionResult = (): UseCompanionResult => ({
 });
 
 describe("FileBrowser WebSocket behavior", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -116,7 +127,18 @@ describe("FileBrowser WebSocket behavior", () => {
     });
 
     mockUseCompanion.mockReturnValue(buildDefaultCompanionResult());
-    mockBuildCompanionWsUrl.mockResolvedValue("ws://localhost:21549/api/ws?hmac=test&ts=1&origin=http%3A%2F%2Flocalhost%3A3000");
+    mockBuildCompanionWsUrl.mockResolvedValue("ws://localhost:21549/api/ws");
+    mockBuildCompanionWsAuthFrame.mockResolvedValue(
+      JSON.stringify({
+        action: "authenticate",
+        key: "public-key",
+        signature: "signed-frame",
+        timestamp: "1",
+        nonce: "nonce",
+        body_sha256: "empty-hash",
+      })
+    );
+    vi.spyOn(companionSession, "buildWebSocketAuthFrame").mockImplementation(() => mockBuildCompanionWsAuthFrame());
 
     setupSuccessfulApiMocks(api as unknown as ApiMock);
   });
@@ -157,7 +179,7 @@ describe("FileBrowser WebSocket behavior", () => {
     expect(infoSpy.mock.calls.some(([, context]) => JSON.stringify(context).includes("fake-token"))).toBe(false);
   });
 
-  it("redacts the companion WebSocket signature from connection logs", async () => {
+  it("does not log query credentials for a Companion WebSocket connection", async () => {
     mockUseCompanion.mockReturnValue({
       ...buildDefaultCompanionResult(),
       status: "paired",
@@ -169,7 +191,11 @@ describe("FileBrowser WebSocket behavior", () => {
       expect(infoSpy).toHaveBeenCalledWith("Connecting to companion WebSocket", { wsUrl: "ws://localhost:21549/api/ws" }, "websocket");
     });
 
-    expect(infoSpy.mock.calls.some(([, context]) => JSON.stringify(context).includes("hmac=test"))).toBe(false);
+    const loggedContexts = infoSpy.mock.calls
+      .map(([, context]) => JSON.stringify(context))
+      .join(" ")
+      .toLowerCase();
+    expect(loggedContexts).not.toMatch(/(?:hmac|signature|secret)=/);
   });
 
   it("does not mark the backend as reconnecting when the realtime socket closes", async () => {
@@ -271,8 +297,9 @@ describe("FileBrowser WebSocket behavior", () => {
     await waitFor(() => expect(InspectableWebSocket.instances.some(matches)).toBe(true));
     const socket = requireTestValue(InspectableWebSocket.instances.find(matches));
     act(() => socket.open());
+    if (transport === "companion") await acknowledgeCompanionAuthentication(socket);
     await waitFor(() => expect(socket.sentMessages.length).toBeGreaterThan(0));
-    const request = JSON.parse(requireTestValue(socket.sentMessages[0]));
+    const request = JSON.parse(requireTestValue(socket.sentMessages.find((message) => JSON.parse(message).action === "subscribe")));
     const refreshControl = screen.getByRole("button", { name: "Refresh" });
     await act(async () =>
       socket.onmessage?.(
@@ -466,6 +493,32 @@ describe("FileBrowser WebSocket behavior", () => {
     expect(InspectableWebSocket.instances.every((socket) => !socket.url.includes("21549"))).toBe(true);
   });
 
+  it("sends a signed authenticate frame before any local subscription", async () => {
+    mockUseCompanion.mockReturnValue({
+      ...buildDefaultCompanionResult(),
+      status: "paired",
+      drives: [{ id: "local-drive:c", name: "Drive C", drive_type: "fixed" }],
+    });
+    await renderBrowserAndFlush("/browse/local/c/Users");
+    await waitFor(() => expect(InspectableWebSocket.instances.some(isCompanionSocket)).toBe(true));
+    const socket = requireTestValue(InspectableWebSocket.instances.find(isCompanionSocket));
+    expect(new URL(socket.url).search).toBe("");
+
+    await act(async () => socket.open());
+    await waitFor(() => expect(socket.sentMessages.length).toBeGreaterThan(0));
+
+    expect(JSON.parse(socket.sentMessages[0]!)).toEqual({
+      action: "authenticate",
+      key: "public-key",
+      signature: "signed-frame",
+      timestamp: "1",
+      nonce: "nonce",
+      body_sha256: "empty-hash",
+    });
+    expect(mockBuildCompanionWsAuthFrame).toHaveBeenCalledOnce();
+    expect(socket.sentMessages).toHaveLength(1);
+  });
+
   it("builds a companion WebSocket after a visible local-drive pane becomes active", async () => {
     mockUseCompanion.mockReturnValue({
       ...buildDefaultCompanionResult(),
@@ -512,6 +565,7 @@ describe("FileBrowser WebSocket behavior", () => {
     await act(async () => {
       companionSocket?.open();
     });
+    await acknowledgeCompanionAuthentication(companionSocket);
 
     await waitFor(() => {
       expect(parseSentMessages(backendSocket)).toContainEqual({
@@ -656,6 +710,7 @@ describe("FileBrowser WebSocket behavior", () => {
     await act(async () => {
       companionSocket?.open();
     });
+    await acknowledgeCompanionAuthentication(companionSocket);
 
     await waitFor(() => {
       expect(parseSentMessages(companionSocket)).toContainEqual({

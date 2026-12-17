@@ -30,10 +30,6 @@
 - Don't use magic strings or magic numbers. Use centrally defined constants, enums, or similar instead.
 - Before changing any form, settings surface, or dialog, read `website/content/docs/<VERSION>/developer-guide/frontend-architecture/settings-form-dialog-pattern/index.md`.
 
-## Git Commits
-
-- Never commit your changes. That will be done manually.
-
 ## Documentation
 
 - All end-user, admin, developer, and website docs live in `website/content/docs/`.

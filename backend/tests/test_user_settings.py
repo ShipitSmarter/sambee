@@ -191,6 +191,27 @@ class TestCurrentUserSettingsApi:
         assert data["browser"]["selected_connection_id"] is None
         assert data["text_editor"] == {"max_file_size_bytes": 52_428_800, "word_wrap_enabled": None}
 
+    def test_live_directory_updates_are_enabled_by_default_and_overridable_per_connection(
+        self,
+        client: TestClient,
+        auth_headers_user: dict[str, str],
+        auth_headers_admin: dict[str, str],
+    ) -> None:
+        endpoint = "/api/auth/me/settings"
+        default_settings = client.get(endpoint, headers=auth_headers_user)
+        assert default_settings.status_code == 200
+        assert default_settings.json()["browser"]["live_directory_updates"] == {}
+
+        payload = {"field": "browser.live_directory_updates", "value": {"smb:alpha": False}}
+        updated = client.put(endpoint, headers=auth_headers_user, json=payload)
+        assert updated.status_code == 200, updated.text
+        assert updated.json() == payload
+
+        saved = client.get(endpoint, headers=auth_headers_user).json()["browser"]["live_directory_updates"]
+        assert saved.get("smb:alpha", True) is False
+        assert saved.get("smb:beta", True) is True
+        assert client.get(endpoint, headers=auth_headers_admin).json()["browser"]["live_directory_updates"] == {}
+
     def test_user_updates_independent_settings(self, client: TestClient, auth_headers_user: dict[str, str], session: Session) -> None:
         created = client.post("/api/themes", headers=auth_headers_user, json={"scope": "user", "definition": complete_theme_definition()})
         assert created.status_code == 201

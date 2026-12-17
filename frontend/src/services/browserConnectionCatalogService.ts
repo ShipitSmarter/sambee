@@ -1,6 +1,6 @@
 import type { Connection } from "../types";
 import api from "./api";
-import companionService, { buildCompanionWsUrl, type DriveInfo, hasStoredSecret } from "./companion";
+import companionService, { buildCompanionWsUrl, type DriveInfo, hasStoredPairingKey } from "./companion";
 
 export interface BrowserConnectionCatalogService {
   getConnections(): Promise<Connection[]>;
@@ -10,6 +10,6 @@ export interface BrowserConnectionCatalogService {
 
 export const browserConnectionCatalogService: BrowserConnectionCatalogService = {
   getConnections: () => api.getConnections(),
-  getStoredCompanionDrives: () => (hasStoredSecret() ? companionService.getDrives() : Promise.resolve([])),
+  getStoredCompanionDrives: () => (hasStoredPairingKey() ? companionService.getDrives() : Promise.resolve([])),
   getCompanionWebSocketUrl: () => buildCompanionWsUrl(),
 };

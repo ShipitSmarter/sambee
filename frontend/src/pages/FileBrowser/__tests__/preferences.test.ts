@@ -24,6 +24,7 @@ vi.mock("../../../services/userSettingsStore", () => ({
 import { authSession } from "../../../services/authSession";
 import {
   isQuickBarKeyboardEvidenceEvent,
+  shouldApplyLiveDirectoryChange,
   shouldUseTouchSelectionControls,
   useQuickBarKeyboardHints,
   useTextEditorMaxFileSizeBytesPreference,
@@ -45,6 +46,12 @@ describe("File Browser preferences", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("keeps live directory updates enabled by default and scopes opt-outs to one connection", () => {
+    expect(shouldApplyLiveDirectoryChange("smb:alpha", undefined)).toBe(true);
+    expect(shouldApplyLiveDirectoryChange("smb:alpha", { "smb:alpha": false })).toBe(false);
+    expect(shouldApplyLiveDirectoryChange("smb:beta", { "smb:alpha": false })).toBe(true);
   });
 
   it("uses the confirmed text editor size from the current-user setting store", async () => {

@@ -3,7 +3,7 @@ import api from "../../services/api";
 import companionService, {
   type CompanionAuthProtocolStatus,
   getCompanionAuthProtocolStatus,
-  hasStoredSecret,
+  hasStoredPairingKey,
   isCompanionAuthSignatureMismatch,
   type PairStatusResponse,
 } from "../../services/companion";
@@ -161,7 +161,7 @@ export async function loadLocalDrivesSettingsData(): Promise<LocalDrivesSettings
         authProtocolStatus = getCompanionAuthProtocolStatus(health);
         if (authProtocolStatus === "compatible") {
           currentPairStatus = await companionService.getPairStatus();
-          if (currentPairStatus.status === "paired" && hasStoredSecret()) {
+          if (currentPairStatus.status === "paired" && hasStoredPairingKey()) {
             try {
               await companionService.testPairing();
               pairingVerified = true;

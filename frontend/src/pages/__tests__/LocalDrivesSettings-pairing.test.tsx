@@ -6,12 +6,12 @@ import { clearCachedAsyncData } from "../../hooks/useCachedAsyncData";
 import { SambeeThemeProvider } from "../../theme";
 import { LocalDrivesSettings } from "../LocalDrivesSettings";
 
-const { mockCheckHealth, mockGetPairStatus, mockGetCompanionDownloads, mockHasStoredSecret, mockCancelPairing, mockInitiatePairing } =
+const { mockCheckHealth, mockGetPairStatus, mockGetCompanionDownloads, mockHasStoredPairingKey, mockCancelPairing, mockInitiatePairing } =
   vi.hoisted(() => ({
     mockCheckHealth: vi.fn(),
     mockGetPairStatus: vi.fn(),
     mockGetCompanionDownloads: vi.fn(),
-    mockHasStoredSecret: vi.fn(),
+    mockHasStoredPairingKey: vi.fn(),
     mockCancelPairing: vi.fn(),
     mockInitiatePairing: vi.fn(),
   }));
@@ -43,12 +43,12 @@ vi.mock("../../services/companion", () => ({
     cancelPairing: mockCancelPairing,
     initiatePairing: mockInitiatePairing,
   },
-  clearStoredSecret: vi.fn(),
-  hasStoredSecret: mockHasStoredSecret,
+  clearStoredPairingKey: vi.fn(),
+  hasStoredPairingKey: mockHasStoredPairingKey,
   getCompanionAuthProtocolStatus: (health: { auth_protocol_version?: number }) =>
-    (health.auth_protocol_version ?? 0) < 2
+    (health.auth_protocol_version ?? 0) < 3
       ? "companion_update_required"
-      : health.auth_protocol_version === 2
+      : health.auth_protocol_version === 3
         ? "compatible"
         : "browser_update_required",
   isCompanionAuthSignatureMismatch: vi.fn(() => false),
@@ -78,7 +78,7 @@ describe("LocalDrivesSettings pairing dialog integration", () => {
     vi.clearAllMocks();
     clearCachedAsyncData();
     mockNavigatorDevice();
-    mockCheckHealth.mockResolvedValue({ status: "ok", paired: false, auth_protocol_version: 2 });
+    mockCheckHealth.mockResolvedValue({ status: "ok", paired: false, auth_protocol_version: 3 });
     mockGetPairStatus.mockResolvedValue({
       current_origin: window.location.origin,
       current_origin_paired: false,
@@ -93,7 +93,7 @@ describe("LocalDrivesSettings pairing dialog integration", () => {
         "windows-x64": "https://downloads.example.test/Sambee-Companion.exe",
       },
     });
-    mockHasStoredSecret.mockReturnValue(false);
+    mockHasStoredPairingKey.mockReturnValue(false);
     mockInitiatePairing.mockResolvedValue({ pairingId: "pair-1", pairingCode: "ABC123" });
     mockCancelPairing.mockResolvedValue(undefined);
   });

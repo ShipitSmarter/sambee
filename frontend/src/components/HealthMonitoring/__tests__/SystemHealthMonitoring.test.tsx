@@ -37,7 +37,7 @@ vi.mock(import("../../../services/companion"), async (importOriginal) => {
   return {
     ...actual,
     default: Object.assign(actual.default, { getDrivesCapacity: vi.fn() }),
-    hasStoredSecret: vi.fn(() => true),
+    hasStoredPairingKey: vi.fn(() => true),
   };
 });
 

@@ -1,8 +1,8 @@
 //! Pairing protocol — Bluetooth-style numeric comparison.
 //!
-//! Establishes a shared secret between the Sambee frontend and the companion
-//! via a one-time user-confirmed exchange. The secret is stored in the OS
-//! keychain and used to authenticate all subsequent API requests.
+//! Registers an origin-bound browser public key through a one-time
+//! user-confirmed exchange. The public key is stored in the OS keychain and
+//! used to authenticate subsequent API requests.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
@@ -14,13 +14,13 @@ use uuid::Uuid;
 
 use super::DownloadIntent;
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub enum VerifiedOriginRecordReason {
     PairingCompleted,
-    RecoveredFromAuthenticatedRequest,
 }
 
-/// Keyring service name for storing pairing secrets.
+/// Keyring service name for pairing credentials.
 const KEYRING_SERVICE: &str = "sambee-companion";
 
 /// Reserved keyring account used to persist the list of paired origins.
@@ -52,6 +52,8 @@ const PAIRING_WINDOW_COOLDOWN: Duration = Duration::from_secs(5);
 /// Allow only one pending pairing at a time so arbitrary sites cannot fan out
 /// native approval windows concurrently.
 const MAX_PENDING_PAIRINGS: usize = 1;
+const REQUEST_NONCE_CACHE_TTL: Duration = Duration::from_secs(61);
+const MAX_REQUEST_NONCES: usize = 8192;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PairingInitiateError {
@@ -75,11 +77,14 @@ pub struct PairingState {
     paired_origins: Mutex<Vec<String>>,
     authority: Mutex<SettingsAuthority>,
     pub(crate) download_intents: Mutex<HashMap<String, DownloadIntent>>,
+    used_request_nonces: Mutex<HashMap<String, Instant>>,
 
     pairing_window_cooldown: Duration,
     max_pending_pairings: usize,
     #[cfg(test)]
     test_secrets: Option<Mutex<HashMap<String, String>>>,
+    #[cfg(test)]
+    test_public_keys: Option<Mutex<HashMap<String, String>>>,
 }
 
 /// A pairing attempt in progress.
@@ -95,6 +100,8 @@ struct PendingPairing {
     origin: String,
     /// Whether the companion side has been confirmed by the user.
     companion_confirmed: bool,
+    /// Browser P-256 public key registered for this pairing.
+    public_key: Vec<u8>,
 }
 
 #[allow(dead_code)]
@@ -162,10 +169,13 @@ impl PairingState {
             paired_origins: Mutex::new(Vec::new()),
             authority: Mutex::new(SettingsAuthority::default()),
             download_intents: Mutex::new(HashMap::new()),
+            used_request_nonces: Mutex::new(HashMap::new()),
             pairing_window_cooldown: PAIRING_WINDOW_COOLDOWN,
             max_pending_pairings: MAX_PENDING_PAIRINGS,
             #[cfg(test)]
             test_secrets: None,
+            #[cfg(test)]
+            test_public_keys: None,
         }
     }
 
@@ -173,6 +183,7 @@ impl PairingState {
     pub(crate) fn new_with_memory_keychain() -> Self {
         let mut state = Self::new();
         state.test_secrets = Some(Mutex::new(HashMap::new()));
+        state.test_public_keys = Some(Mutex::new(HashMap::new()));
         state
     }
 
@@ -198,9 +209,11 @@ impl PairingState {
             paired_origins: Mutex::new(Vec::new()),
             authority: Mutex::new(SettingsAuthority::default()),
             download_intents: Mutex::new(HashMap::new()),
+            used_request_nonces: Mutex::new(HashMap::new()),
             pairing_window_cooldown,
             max_pending_pairings,
             test_secrets: None,
+            test_public_keys: None,
         }
     }
 
@@ -216,13 +229,26 @@ impl PairingState {
         origins.contains(&origin.to_string())
     }
 
+    /// Atomically consume an authenticated request nonce while bounding retained replay state.
+    pub fn consume_request_nonce(&self, nonce: &str) -> bool {
+        let mut nonces = self.used_request_nonces.lock().unwrap();
+        let now = Instant::now();
+        nonces.retain(|_, seen_at| now.duration_since(*seen_at) < REQUEST_NONCE_CACHE_TTL);
+        if nonces.contains_key(nonce) || nonces.len() >= MAX_REQUEST_NONCES {
+            return false;
+        }
+        nonces.insert(nonce.to_owned(), now);
+        true
+    }
+
     /// Return all currently paired origins.
     pub fn get_paired_origins(&self) -> Vec<String> {
         let origins = self.paired_origins.lock().unwrap();
         origins.clone()
     }
 
-    /// Record an origin that has proven it holds a valid pairing secret.
+    /// Record an origin after it completes public-key pairing.
+    #[cfg(test)]
     pub fn record_verified_origin(&self, origin: &str, reason: VerifiedOriginRecordReason) {
         let _origin_updates = match self.origin_updates.lock() {
             Ok(guard) => guard,
@@ -234,19 +260,15 @@ impl PairingState {
         self.record_verified_origin_locked(origin, reason);
     }
 
+    #[cfg(test)]
     fn record_verified_origin_locked(&self, origin: &str, reason: VerifiedOriginRecordReason) {
-        if matches!(reason, VerifiedOriginRecordReason::RecoveredFromAuthenticatedRequest) && self.get_secret_for_origin(origin).is_none() {
-            warn!("Skipped recovery of paired origin {origin}: its pairing secret is no longer available");
-            return;
-        }
-
         let mut origins = self.paired_origins.lock().unwrap();
         if let Some(index) = origins.iter().position(|entry| entry == origin) {
             if matches!(reason, VerifiedOriginRecordReason::PairingCompleted) {
                 origins.remove(index);
                 origins.push(origin.to_string());
                 if let Err(e) = self.store_origins(&origins) {
-                    warn!("Failed to persist paired origins list after auth for {origin}: {e}");
+                    warn!("Failed to persist paired origins list after pairing for {origin}: {e}");
                 }
             }
             return;
@@ -254,22 +276,37 @@ impl PairingState {
 
         origins.push(origin.to_string());
         if let Err(e) = self.store_origins(&origins) {
-            warn!("Failed to persist paired origins list after auth for {origin}: {e}");
+            warn!("Failed to persist paired origins list after pairing for {origin}: {e}");
         }
 
-        match reason {
-            VerifiedOriginRecordReason::PairingCompleted => {
-                info!("Recorded paired origin during pairing completion: {origin}");
-            }
-            VerifiedOriginRecordReason::RecoveredFromAuthenticatedRequest => {
-                info!("Recovered paired origin from successful authenticated request: {origin}");
-            }
-        }
+        info!("Recorded paired origin during pairing completion: {origin}");
     }
 
-    /// Start a new pairing: store the browser nonce, generate companion nonce,
-    /// return the pairing ID and companion nonce.
+    /// Test helper for callers that only need a pending pairing transaction.
+    #[cfg(test)]
     pub fn initiate(&self, nonce_browser_hex: &str, origin: &str) -> Result<(String, String, String), PairingInitiateError> {
+        use base64::Engine;
+        use p256::ecdsa::SigningKey;
+
+        let signing_key = SigningKey::from_bytes((&[1u8; 32]).into()).expect("fixed test key is valid");
+        let public_key = base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
+        self.initiate_with_public_key(nonce_browser_hex, &public_key, origin)
+    }
+
+    /// Start a new pairing, binding the transaction to the browser public key.
+    pub fn initiate_with_public_key(
+        &self,
+        nonce_browser_hex: &str,
+        public_key_b64: &str,
+        origin: &str,
+    ) -> Result<(String, String, String), PairingInitiateError> {
+        use base64::Engine;
+
+        let public_key = base64::engine::general_purpose::STANDARD
+            .decode(public_key_b64)
+            .map_err(|_| PairingInitiateError::Validation("Invalid public key encoding".to_string()))?;
+        p256::ecdsa::VerifyingKey::from_sec1_bytes(&public_key)
+            .map_err(|_| PairingInitiateError::Validation("Invalid P-256 public key".to_string()))?;
         let nonce_browser = hex::decode(nonce_browser_hex)
             .map_err(|_| PairingInitiateError::Validation("Invalid hex encoding for nonce_browser".to_string()))?;
 
@@ -323,11 +360,12 @@ impl PairingState {
                 created_at: Instant::now(),
                 origin: origin.to_string(),
                 companion_confirmed: false,
+                public_key,
             },
         );
         *last_initiated_at = Some(Instant::now());
 
-        info!("Pairing initiated: id={pairing_id}, origin={origin}, code={code}");
+        info!("Pairing initiated: id={pairing_id}, origin={origin}");
 
         Ok((pairing_id, nonce_companion_hex, code))
     }
@@ -379,53 +417,49 @@ impl PairingState {
         Ok(())
     }
 
-    /// Complete the pairing: verify the companion confirmed, generate shared secret,
-    /// store it in the keychain, and return it to the browser.
-    pub fn confirm(&self, pairing_id: &str, origin: &str) -> Result<String, String> {
+    /// Complete a public-key pairing after both the browser and Companion approved it.
+    pub fn confirm_public_key(&self, pairing_id: &str, origin: &str, public_key_b64: &str) -> Result<(), String> {
+        use base64::Engine;
+
         let mut pending = self.pending.lock().unwrap();
-
         let pairing = pending.get(pairing_id).ok_or_else(|| "Unknown or expired pairing".to_string())?;
-
         if pairing.origin != origin {
             return Err("Pairing does not belong to this origin".to_string());
         }
-
-        let pairing = pending.remove(pairing_id).ok_or_else(|| "Unknown or expired pairing".to_string())?;
-
         if pairing.created_at.elapsed() >= PAIRING_TIMEOUT {
+            pending.remove(pairing_id);
             return Err("Pairing has expired".to_string());
         }
-
+        let expected_key = &pairing.public_key;
+        let public_key = base64::engine::general_purpose::STANDARD
+            .decode(public_key_b64)
+            .map_err(|_| "Invalid public key encoding".to_string())?;
+        p256::ecdsa::VerifyingKey::from_sec1_bytes(&public_key).map_err(|_| "Invalid P-256 public key".to_string())?;
+        if &public_key != expected_key {
+            return Err("Public key does not match the pairing request".to_string());
+        }
         if !pairing.companion_confirmed {
-            // Put it back — the frontend confirmed but the companion hasn't yet
-            let id = pairing_id.to_string();
-            pending.insert(id, pairing);
             return Err("Waiting for companion confirmation".to_string());
         }
+        let pairing = pending.remove(pairing_id).ok_or_else(|| "Unknown or expired pairing".to_string())?;
+        drop(pending);
 
-        drop(pending); // Release lock before keychain operations
         let _origin_updates = self
             .origin_updates
             .lock()
             .map_err(|_| "Pairing state is unavailable. Restart the Companion.".to_owned())?;
-
-        // Generate shared secret
-        let secret_bytes: Vec<u8> = (0..32).map(|_| rand_byte()).collect();
-        let secret_hex = hex::encode(&secret_bytes);
-
-        // Store in OS keychain
-        if let Err(e) = self.store_secret(&pairing.origin, &secret_hex) {
-            warn!("Failed to store secret in keychain: {e}");
-            return Err(format!("Failed to store pairing secret: {e}"));
+        self.store_public_key(&pairing.origin, public_key_b64)?;
+        {
+            let mut cached_origins = self.paired_origins.lock().unwrap();
+            let mut origins = cached_origins.clone();
+            origins.retain(|entry| entry != &pairing.origin);
+            origins.push(pairing.origin.clone());
+            self.store_origins(&origins)?;
+            *cached_origins = origins;
         }
-
-        // Add to cached paired origins
-        self.record_verified_origin_locked(&pairing.origin, VerifiedOriginRecordReason::PairingCompleted);
-
         self.set_settings_authority(Some(&pairing.origin))?;
-
-        info!("Pairing completed: origin={}", pairing.origin);
-        Ok(secret_hex)
+        info!("Public-key pairing completed for origin {}", pairing.origin);
+        Ok(())
     }
 
     /// Load paired origins from the keychain on startup.
@@ -440,10 +474,10 @@ impl PairingState {
 
         let mut verified_origins = Vec::new();
         for origin in stored_origins {
-            if get_secret_from_keychain(&origin).is_ok() {
+            if get_legacy_hmac_secret_from_keychain(&origin).is_ok() || get_public_key_from_keychain(&origin).is_ok() {
                 verified_origins.push(origin);
             } else {
-                warn!("Skipping paired origin without readable secret in keychain");
+                warn!("Skipping paired origin without a readable stored pairing credential");
             }
         }
 
@@ -458,25 +492,34 @@ impl PairingState {
         info!("Pairing state initialized with {} paired origin(s)", verified_origins.len());
     }
 
-    /// Retrieve the stored secret for an origin from the keychain.
-    pub fn get_secret_for_origin(&self, origin: &str) -> Option<String> {
-        #[cfg(test)]
-        if let Some(secrets) = &self.test_secrets {
-            return secrets.lock().ok()?.get(origin).cloned();
+    /// Retrieve the registered P-256 public key for an exact paired browser origin.
+    pub fn get_public_key_for_origin(&self, origin: &str) -> Option<String> {
+        if !self.paired_origins.lock().ok()?.iter().any(|paired| paired == origin) {
+            return None;
         }
-        get_secret_from_keychain(origin).ok()
+        #[cfg(test)]
+        let encoded = if let Some(keys) = &self.test_public_keys {
+            keys.lock().ok()?.get(origin).cloned()?
+        } else {
+            get_public_key_from_keychain(origin).ok()?
+        };
+        #[cfg(not(test))]
+        let encoded = get_public_key_from_keychain(origin).ok()?;
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&encoded).ok()?;
+        p256::ecdsa::VerifyingKey::from_sec1_bytes(&bytes).ok()?;
+        Some(encoded)
     }
 
-    fn store_secret(&self, origin: &str, secret: &str) -> Result<(), String> {
+    fn store_public_key(&self, origin: &str, public_key: &str) -> Result<(), String> {
         #[cfg(test)]
-        if let Some(secrets) = &self.test_secrets {
-            secrets
-                .lock()
+        if let Some(keys) = &self.test_public_keys {
+            keys.lock()
                 .map_err(|_| "Test keychain is unavailable".to_owned())?
-                .insert(origin.to_owned(), secret.to_owned());
+                .insert(origin.to_owned(), public_key.to_owned());
             return Ok(());
         }
-        store_secret_in_keychain(origin, secret)
+        store_public_key_in_keychain(origin, public_key)
     }
 
     fn store_origins(&self, origins: &[String]) -> Result<(), String> {
@@ -519,7 +562,21 @@ impl PairingState {
 
     /// Remove pairing for a specific origin.
     pub fn unpair(&self, origin: &str) -> Result<(), String> {
-        self.unpair_with(origin, store_paired_origins_in_keychain, delete_secret_from_keychain)
+        let had_public_key = self.get_public_key_for_origin(origin).is_some();
+        let result = self.unpair_with(origin, store_paired_origins_in_keychain, delete_legacy_hmac_secret_from_keychain);
+        if result.is_ok() && had_public_key {
+            #[cfg(test)]
+            if let Some(keys) = &self.test_public_keys {
+                if let Ok(mut keys) = keys.lock() {
+                    keys.remove(origin);
+                }
+            }
+            #[cfg(not(test))]
+            if let Err(error) = delete_public_key_from_keychain(origin) {
+                warn!("Failed to remove public key from keychain for {origin}: {error}");
+            }
+        }
+        result
     }
 
     fn unpair_with(
@@ -565,7 +622,11 @@ impl PairingState {
     pub(crate) fn unpair_for_test(&self, origin: &str) -> Result<(), String> {
         // Changing the authority requires keychain access.
         assert_ne!(self.settings_authority()?.origin.as_deref(), Some(origin));
-        self.unpair_with(origin, |_| Ok(()), |_| Ok(()))
+        let result = self.unpair_with(origin, |_| Ok(()), |_| Ok(()));
+        if let Some(keys) = &self.test_public_keys {
+            keys.lock().unwrap().remove(origin);
+        }
+        result
     }
 }
 
@@ -580,13 +641,36 @@ fn compute_pairing_code(nonce_browser: &[u8], nonce_companion: &[u8]) -> String 
 
 // ─── Keychain operations ─────────────────────────────────────────────────────
 
-/// Store a pairing secret in the OS keychain.
-fn store_secret_in_keychain(origin: &str, secret: &str) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, origin).map_err(|e| format!("Keyring entry creation failed: {e}"))?;
+/// Account namespace for origin-bound ECDSA public keys. Keep these separate from
+/// legacy HMAC entries so the public key can never be mistaken for an HMAC secret.
+fn public_key_account(origin: &str) -> String {
+    format!("ecdsa:{origin}")
+}
+
+/// Store a browser public key in the OS keychain under its exact origin account.
+fn store_public_key_in_keychain(origin: &str, public_key: &str) -> Result<(), String> {
+    let account = public_key_account(origin);
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &account).map_err(|e| format!("Keyring entry creation failed: {e}"))?;
     entry
-        .set_password(secret)
-        .map_err(|e| format!("Keyring set_password failed: {e}"))?;
+        .set_password(public_key)
+        .map_err(|e| format!("Keyring set public key failed: {e}"))?;
     Ok(())
+}
+
+/// Retrieve the browser public key stored for an origin from the OS keychain.
+fn get_public_key_from_keychain(origin: &str) -> Result<String, String> {
+    let account = public_key_account(origin);
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &account).map_err(|e| format!("Keyring entry creation failed: {e}"))?;
+    entry.get_password().map_err(|e| format!("Keyring get public key failed: {e}"))
+}
+
+#[cfg(not(test))]
+fn delete_public_key_from_keychain(origin: &str) -> Result<(), String> {
+    let account = public_key_account(origin);
+    let entry = keyring::Entry::new(KEYRING_SERVICE, &account).map_err(|e| format!("Keyring entry creation failed: {e}"))?;
+    entry
+        .delete_credential()
+        .map_err(|e| format!("Keyring delete public key failed: {e}"))
 }
 
 /// Persist the list of paired origins in the OS keychain.
@@ -613,26 +697,22 @@ fn load_paired_origins_from_keychain() -> Result<Vec<String>, String> {
     serde_json::from_str(&serialized).map_err(|e| format!("Failed to deserialize paired origins: {e}"))
 }
 
-/// Retrieve a pairing secret from the OS keychain.
-fn get_secret_from_keychain(origin: &str) -> Result<String, String> {
+/// Read a legacy HMAC secret only to preserve old pairing metadata on startup.
+/// This value is never used for request authentication.
+fn get_legacy_hmac_secret_from_keychain(origin: &str) -> Result<String, String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, origin).map_err(|e| format!("Keyring entry creation failed: {e}"))?;
     entry.get_password().map_err(|e| format!("Keyring get_password failed: {e}"))
 }
 
-/// Delete a pairing secret from the OS keychain.
+/// Delete a legacy HMAC entry during explicit unpair.
 #[allow(dead_code)]
-fn delete_secret_from_keychain(origin: &str) -> Result<(), String> {
+fn delete_legacy_hmac_secret_from_keychain(origin: &str) -> Result<(), String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, origin).map_err(|e| format!("Keyring entry creation failed: {e}"))?;
     entry.delete_credential().map_err(|e| format!("Keyring delete failed: {e}"))
 }
 
-/// Generate a single random byte using a simple entropy source.
-///
-/// Uses `uuid::Uuid::new_v4()` as a source of randomness since we already
-/// depend on the `uuid` crate. For security-critical randomness in production,
-/// consider the `getrandom` crate directly.
+/// Take a byte from a v4 UUID to build the temporary pairing nonce.
 fn rand_byte() -> u8 {
-    // Use the first byte of a v4 UUID as a random byte source
     Uuid::new_v4().as_bytes()[0]
 }
 
@@ -697,15 +777,74 @@ mod tests {
     }
 
     #[test]
-    fn rejects_confirm_for_different_origin() {
-        let pairing = PairingState::new_with_limits(Duration::ZERO, 1);
+    fn rejects_public_key_confirmation_for_different_origin() {
+        use base64::Engine;
+        use p256::ecdsa::SigningKey;
 
-        let (pairing_id, _, _) = pairing.initiate(NONCE_A, "https://sambee.example").unwrap();
+        let pairing = PairingState::new_with_memory_keychain();
+        let origin = "https://sambee.example";
+        let signing_key = SigningKey::from_bytes((&[4u8; 32]).into()).unwrap();
+        let public_key = base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
+        let (pairing_id, _, _) = pairing.initiate_with_public_key(NONCE_A, &public_key, origin).unwrap();
         pairing.companion_confirm(&pairing_id).unwrap();
 
-        let err = pairing.confirm(&pairing_id, "https://other.example").unwrap_err();
+        let err = pairing
+            .confirm_public_key(&pairing_id, "https://other.example", &public_key)
+            .unwrap_err();
         assert!(err.contains("does not belong to this origin"));
-        assert_eq!(pairing.get_pending_origin(&pairing_id).as_deref(), Some("https://sambee.example"));
+        assert_eq!(pairing.get_pending_origin(&pairing_id).as_deref(), Some(origin));
+    }
+
+    #[test]
+    fn public_keys_are_registered_only_for_the_confirmed_origin() {
+        use base64::Engine;
+        use p256::ecdsa::SigningKey;
+
+        let pairing = PairingState::new_with_memory_keychain();
+        let origin = "https://sambee.example";
+        let signing_key = SigningKey::from_bytes((&[2u8; 32]).into()).unwrap();
+        let public_key = base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
+        let (pairing_id, _, _) = pairing.initiate_with_public_key(NONCE_A, &public_key, origin).unwrap();
+        assert!(pairing.get_public_key_for_origin(origin).is_none());
+        pairing.companion_confirm(&pairing_id).unwrap();
+        pairing.confirm_public_key(&pairing_id, origin, &public_key).unwrap();
+        assert!(pairing.confirm_public_key(&pairing_id, origin, &public_key).is_err());
+
+        assert_eq!(pairing.get_public_key_for_origin(origin).as_deref(), Some(public_key.as_str()));
+        assert!(!pairing.test_secrets.as_ref().unwrap().lock().unwrap().contains_key(origin));
+        assert!(pairing.get_public_key_for_origin("https://other.example").is_none());
+        assert!(pairing.get_public_key_for_origin(origin).is_some());
+    }
+
+    #[test]
+    fn unpaired_public_key_is_not_available_even_if_stale_credential_remains() {
+        use base64::Engine;
+        use p256::ecdsa::SigningKey;
+
+        let pairing = PairingState::new_with_memory_keychain();
+        let origin = "https://sambee.example";
+        let signing_key = SigningKey::from_bytes((&[3u8; 32]).into()).unwrap();
+        let public_key = base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
+        let (pairing_id, _, _) = pairing.initiate_with_public_key(NONCE_A, &public_key, origin).unwrap();
+        pairing.companion_confirm(&pairing_id).unwrap();
+        pairing.confirm_public_key(&pairing_id, origin, &public_key).unwrap();
+
+        pairing.unpair_with(origin, |_| Ok(()), |_| Ok(())).unwrap();
+
+        assert!(pairing.test_public_keys.as_ref().unwrap().lock().unwrap().contains_key(origin));
+        assert!(pairing.get_public_key_for_origin(origin).is_none());
+    }
+
+    #[test]
+    fn replay_cache_rejects_reuse_and_never_grows_past_its_limit() {
+        let pairing = PairingState::new();
+        assert!(pairing.consume_request_nonce("origin\nfirst"));
+        assert!(!pairing.consume_request_nonce("origin\nfirst"));
+        for index in 1..MAX_REQUEST_NONCES {
+            assert!(pairing.consume_request_nonce(&format!("origin\n{index}")));
+        }
+        assert_eq!(pairing.used_request_nonces.lock().unwrap().len(), MAX_REQUEST_NONCES);
+        assert!(!pairing.consume_request_nonce("origin\nover-capacity"));
     }
 
     #[test]
@@ -753,6 +892,9 @@ mod tests {
 
     #[test]
     fn concurrent_pairing_and_unpairing_preserve_new_authority() {
+        use base64::Engine;
+        use p256::ecdsa::SigningKey;
+
         keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
         let pairing = Arc::new(PairingState::new_with_limits(Duration::ZERO, 1));
         let first = "https://first.example";
@@ -762,15 +904,20 @@ mod tests {
         pairing.record_verified_origin(second, VerifiedOriginRecordReason::PairingCompleted);
         pairing.set_test_authority(Some(second));
 
-        let (pairing_id, _, _) = pairing.initiate(NONCE_C, third).unwrap();
+        let signing_key = SigningKey::from_bytes((&[5u8; 32]).into()).unwrap();
+        let public_key = base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
+        let (pairing_id, _, _) = pairing.initiate_with_public_key(NONCE_C, &public_key, third).unwrap();
         pairing.companion_confirm(&pairing_id).unwrap();
 
         let barrier = Arc::new(Barrier::new(3));
         let pairing_to_confirm = Arc::clone(&pairing);
         let confirm_barrier = Arc::clone(&barrier);
+        let public_key_to_confirm = public_key.clone();
         let confirm = std::thread::spawn(move || {
             confirm_barrier.wait();
-            pairing_to_confirm.confirm(&pairing_id, third).unwrap();
+            pairing_to_confirm
+                .confirm_public_key(&pairing_id, third, &public_key_to_confirm)
+                .unwrap();
         });
 
         let pairing_to_unpair = Arc::clone(&pairing);
@@ -786,9 +933,6 @@ mod tests {
 
         assert_eq!(pairing.get_paired_origins(), vec![first.to_string(), third.to_string()]);
         assert_eq!(pairing.settings_authority().unwrap().origin.as_deref(), Some(third));
-
-        pairing.record_verified_origin(second, VerifiedOriginRecordReason::RecoveredFromAuthenticatedRequest);
-        assert_eq!(pairing.get_paired_origins(), vec![first.to_string(), third.to_string()]);
     }
 
     #[test]

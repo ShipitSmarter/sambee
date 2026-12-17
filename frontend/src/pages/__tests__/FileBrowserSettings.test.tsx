@@ -21,6 +21,12 @@ const {
     includeDotDirectories: { error: null as string | null, pending: false, saved: false },
     shortcutHints: { error: null as string | null, pending: false, saved: false },
     touchFriendlyFileSelection: { error: null as string | null, pending: false, saved: false },
+    liveDirectoryUpdates: {
+      value: { "smb:beta": false } as Record<string, boolean> | undefined,
+      error: null as string | null,
+      pending: false,
+      saved: false,
+    },
   },
 }));
 
@@ -33,6 +39,17 @@ vi.mock("../../services/userSettingsStore", () => ({
         pending: false,
         saved: false,
         commit: vi.fn(),
+        clearError: vi.fn(),
+      };
+    }
+    if (field === "browser.selected_connection_id") {
+      return { confirmedValue: "smb:alpha", error: null, pending: false, saved: false, commit: commitMock, clearError: vi.fn() };
+    }
+    if (field === "browser.live_directory_updates") {
+      return {
+        confirmedValue: settingStates.liveDirectoryUpdates.value,
+        ...settingStates.liveDirectoryUpdates,
+        commit: commitMock,
         clearError: vi.fn(),
       };
     }
@@ -89,6 +106,7 @@ describe("FileBrowserSettings", () => {
       state.pending = false;
       state.saved = false;
     }
+    settingStates.liveDirectoryUpdates.value = { "smb:beta": false };
   });
 
   it("renders the quick navigation settings group", async () => {
@@ -126,6 +144,28 @@ describe("FileBrowserSettings", () => {
     await user.click(screen.getByRole("option", { name: "Always on" }));
 
     expect(commitMock).toHaveBeenCalledWith("always");
+  });
+
+  it("updates live-directory refresh only for the selected connection", async () => {
+    const user = userEvent.setup();
+    await renderSettings();
+
+    const liveUpdates = screen.getByRole("checkbox", {
+      name: "Refresh this connection automatically when its directories change",
+    });
+    expect(liveUpdates).toBeChecked();
+    expect(screen.getByText("Connection: smb:alpha")).toBeInTheDocument();
+
+    await user.click(liveUpdates);
+
+    expect(commitMock).toHaveBeenCalledWith({ "smb:alpha": false, "smb:beta": false });
+  });
+
+  it("keeps live refresh disabled until saved preferences have loaded", async () => {
+    settingStates.liveDirectoryUpdates.value = undefined;
+    await renderSettings();
+
+    expect(screen.getByRole("checkbox", { name: "Refresh this connection automatically when its directories change" })).toBeDisabled();
   });
 
   it("renders checkbox and select persistence feedback", async () => {

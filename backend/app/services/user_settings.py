@@ -263,6 +263,7 @@ def build_current_user_settings_read(*, user_id: uuid.UUID, session: Session) ->
             ),
             selected_connection_id=_parse_optional_string(values.get(UserSettingKey.BROWSER_SELECTED_CONNECTION_ID.value)),
             viewer_associations=_parse_viewer_associations(values.get(UserSettingKey.BROWSER_VIEWER_ASSOCIATIONS.value)),
+            live_directory_updates=_parse_live_directory_updates(values.get(UserSettingKey.BROWSER_LIVE_DIRECTORY_UPDATES.value)),
         ),
         text_editor=TextEditorUserSettingsRead(
             max_file_size_bytes=_parse_int(
@@ -308,6 +309,30 @@ def _built_in_theme_ids() -> set[str]:
         return set(values)
 
     raise RuntimeError("The built-in theme manifest is unavailable")
+
+
+def _parse_live_directory_updates(raw_value: str | None) -> dict[str, bool]:
+    if raw_value is None:
+        return {}
+
+    try:
+        parsed = json.loads(raw_value)
+    except JSONDecodeError:
+        logger.error("Invalid stored live directory updates JSON for user settings")
+        return {}
+
+    if not isinstance(parsed, dict):
+        logger.error("Invalid stored live directory updates value for user settings: expected object")
+        return {}
+
+    valid_preferences: dict[str, bool] = {}
+    for connection_id, enabled in parsed.items():
+        if not isinstance(connection_id, str) or not connection_id.strip() or not isinstance(enabled, bool):
+            logger.error("Invalid live directory update preference encountered in user settings")
+            continue
+        valid_preferences[connection_id] = enabled
+
+    return valid_preferences
 
 
 def _begin_immediate_transaction(session: Session) -> None:
@@ -357,6 +382,13 @@ def update_current_user_settings(
     elif key is UserSettingKey.BROWSER_SELECTED_CONNECTION_ID:
         value = cast(str | None, value)
         value = value.strip() if value is not None else None
+    elif key is UserSettingKey.BROWSER_LIVE_DIRECTORY_UPDATES:
+        live_directory_updates: dict[str, bool] = {}
+        for connection_id, enabled in cast(dict[str, bool], value).items():
+            if not connection_id.strip():
+                raise ValueError("Live directory update preferences require non-empty connection IDs")
+            live_directory_updates[connection_id] = enabled
+        value = live_directory_updates
     elif key is UserSettingKey.BROWSER_VIEWER_ASSOCIATIONS:
         normalized_associations: dict[str, str] = {}
         for raw_key, raw_value in cast(dict[str, str], value).items():

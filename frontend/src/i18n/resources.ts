@@ -552,6 +552,11 @@ export const EN_TRANSLATIONS = {
       shortcutHintsAuto: "Automatic",
       shortcutHintsAlways: "Always show",
       shortcutHintsNever: "Never show",
+      liveDirectoryUpdatesTitle: "Live directory updates",
+      liveDirectoryUpdatesLabel: "Refresh this connection automatically when its directories change",
+      liveDirectoryUpdatesDescription:
+        "Turn this off to stop incoming directory-change notifications from refreshing this connection. Manual refresh still works.",
+      liveDirectoryUpdatesConnection: "Connection: {{connectionId}}",
       fileSelectionTitle: "File selection",
       touchFriendlyFileSelectionLabel: "Touch-friendly file selection",
       touchFriendlyFileSelectionDescription: "Choose when file selection uses touch-sized controls and gestures.",
@@ -631,6 +636,7 @@ export const EN_TRANSLATIONS = {
       pairingTestFailed:
         "Companion rejected this browser's signature. Reload Sambee first; if the test still fails, pair this browser again.",
       pairingTestUnavailable: "Could not verify local-drive access. Check that Companion is running, then try the test again.",
+      sessionOnlyPairingWarning: "This pairing is available only until you close this page because the browser could not save its key.",
       reloadButton: "Reload Sambee",
       statusUnavailable:
         "Sambee Companion is not running on this computer. Start it, then return here to pair this browser, test local-drive access, or launch local files from Sambee.",

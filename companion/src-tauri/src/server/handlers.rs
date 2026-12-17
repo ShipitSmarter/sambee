@@ -17,9 +17,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{OriginalUri, Path, Query, State, WebSocketUpgrade};
+use axum::extract::{Extension, OriginalUri, Path, Query, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
@@ -57,6 +57,7 @@ use super::archive_sessions::{
     RelayLiveSourceDetails, ARCHIVE_SESSION_TIMEOUT,
 };
 use super::auth;
+use super::auth::ViewerTicketStore;
 use super::drives;
 use super::edit_locks::EDIT_LOCK_LOST_CODE;
 use super::errors::{
@@ -74,6 +75,36 @@ use super::target_resolution::{
     TargetResolutionPolicy, TargetSnapshot,
 };
 use super::{AppState, DownloadIntent};
+
+#[derive(Deserialize)]
+pub struct ViewerTicketRequest {
+    method: String,
+    path_and_query: String,
+}
+
+#[derive(Serialize)]
+struct ViewerTicketResponse {
+    ticket: String,
+}
+
+/// Issue a short-lived URL ticket after the request passes ECDSA middleware.
+pub async fn create_viewer_ticket(
+    Extension(tickets): Extension<Arc<ViewerTicketStore>>,
+    headers: HeaderMap,
+    Json(request): Json<ViewerTicketRequest>,
+) -> Result<Response, ApiError> {
+    let origin = headers
+        .get("origin")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::Forbidden("Missing or invalid Origin header".to_string()))?;
+    let ticket = tickets.issue(origin, &request.method, &request.path_and_query)?;
+    let mut response = Json(ViewerTicketResponse { ticket }).into_response();
+    response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
+    response
+        .headers_mut()
+        .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    Ok(response)
+}
 
 /// Shared directory-index coordinator for directory reads and namespace mutations.
 #[derive(Clone)]
@@ -255,28 +286,20 @@ fn resolve_local_archive_inspection_coordinator(
 
 // ─── WebSocket ───────────────────────────────────────────────────────────────
 
-/// Query parameters for WebSocket authentication.
-///
-/// The browser WebSocket API does not support custom headers, so HMAC
-/// credentials are passed as query parameters on the upgrade request.
-#[derive(Deserialize)]
-pub struct WsAuthParams {
-    hmac: Option<String>,
-    ts: Option<String>,
-    origin: Option<String>,
-}
-
 /// `GET /api/ws` — WebSocket endpoint for real-time directory change notifications.
 ///
-/// Authenticates via query parameters (`hmac`, `ts`, `origin`), then upgrades
-/// to a WebSocket connection. Uses the same JSON protocol as the backend:
+/// Requires an exact browser Origin at upgrade, then authenticates the first
+/// frame with an origin-bound ECDSA signature before processing any controls.
+/// Uses the same JSON protocol as the backend:
 ///
 /// **Client → Companion:**
+/// - `{"action":"authenticate","key":"…","signature":"…","timestamp":"…","nonce":"…","body_sha256":"…"}` (required first frame)
 /// - `{"action": "subscribe", "connection_id": "local-drive:c", "path": "some/dir"}`
 /// - `{"action": "unsubscribe", "connection_id": "local-drive:c", "path": "some/dir"}`
 /// - `{"action": "ping"}`
 ///
 /// **Companion → Client:**
+/// - `{"type": "authenticated"}` (sent only after signature validation)
 /// - `{"type": "subscribed", "connection_id": "...", "path": "..."}`
 /// - `{"type": "unsubscribed", "connection_id": "...", "path": "..."}`
 /// - `{"type": "directory_changed", "connection_id": "...", "path": "..."}`
@@ -285,28 +308,46 @@ pub async fn ws_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
     OriginalUri(uri): OriginalUri,
-    Query(params): Query<WsAuthParams>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let hmac_val = params.hmac.ok_or_else(|| ApiError::Forbidden("Missing hmac query param".into()))?;
-    let ts_val = params.ts.ok_or_else(|| ApiError::Forbidden("Missing ts query param".into()))?;
-    let origin_val = params
-        .origin
-        .ok_or_else(|| ApiError::Forbidden("Missing origin query param".into()))?;
-
-    let log_context = auth::AuthLogContext {
-        auth_transport: "query",
-        method: "GET",
-        path: "/api/ws",
-    };
-
-    auth::validate_hmac_public(&state, &origin_val, &hmac_val, &ts_val, &uri, &log_context)?;
-
-    Ok(ws.on_upgrade(move |socket| handle_ws_connection(socket, state)))
+    auth::validate_websocket_upgrade_target(&uri)?;
+    let mut origin_values = headers.get_all("origin").iter();
+    let origin_header = origin_values.next().and_then(|value| value.to_str().ok());
+    if origin_values.next().is_some() {
+        return Err(ApiError::Forbidden("Missing or invalid Origin header".into()));
+    }
+    let origin = auth::validate_websocket_origin(origin_header)?;
+    Ok(ws.on_upgrade(move |socket| handle_ws_connection(socket, state, origin)))
 }
 
+const WS_AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Handle a single WebSocket connection after the upgrade.
-async fn handle_ws_connection(mut socket: WebSocket, state: Arc<AppState>) {
-    info!("WebSocket client connected");
+async fn handle_ws_connection(mut socket: WebSocket, state: Arc<AppState>, origin: String) {
+    let authenticated = auth::validate_ws_first_frame(
+        &state.pairing,
+        &origin,
+        || async {
+            match socket.recv().await {
+                Some(Ok(Message::Text(text))) => Some(text.to_string()),
+                _ => None,
+            }
+        },
+        WS_AUTH_HANDSHAKE_TIMEOUT,
+    )
+    .await;
+    if !authenticated {
+        let _ = socket.send(Message::Close(None)).await;
+        return;
+    }
+    if socket
+        .send(Message::Text(serde_json::json!({ "type": "authenticated" }).to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    info!("WebSocket client authenticated");
     let mut rx = state.watcher.subscribe_events();
     let mut subscriptions: HashSet<String> = HashSet::new();
 
@@ -472,7 +513,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> 
 #[derive(Deserialize)]
 pub struct PairInitiateRequest {
     pub nonce_browser: String,
-    pub origin: Option<String>,
+    pub public_key: String,
 }
 
 /// `POST /api/pair/initiate` — start a pairing exchange.
@@ -481,19 +522,17 @@ pub async fn pair_initiate(
     headers: HeaderMap,
     Json(body): Json<PairInitiateRequest>,
 ) -> Result<Json<PairInitiateResponse>, ApiError> {
-    let origin = extract_origin(&headers).or_else(|_| extract_origin_from_pair_initiate_request(&body))?;
+    let origin = extract_origin(&headers)?;
 
-    let (pairing_id, nonce_companion, code) = state.pairing.initiate(&body.nonce_browser, &origin).map_err(|err| match err {
-        PairingInitiateError::Validation(msg) => ApiError::BadRequest(msg),
-        PairingInitiateError::RateLimited(msg) => ApiError::TooManyRequests(msg),
-    })?;
+    let (pairing_id, nonce_companion, code) = state
+        .pairing
+        .initiate_with_public_key(&body.nonce_browser, &body.public_key, &origin)
+        .map_err(|err| match err {
+            PairingInitiateError::Validation(msg) => ApiError::BadRequest(msg),
+            PairingInitiateError::RateLimited(msg) => ApiError::TooManyRequests(msg),
+        })?;
 
     show_pairing_window(&state.app, &pairing_id, &origin, &code);
-
-    // The companion UI will be notified of the pending pairing via
-    // PairingState::get_pending_pairings() and show the code in a native dialog.
-    // That flow is triggered by a Tauri event (handled separately).
-    log::info!("Pairing code for UI display: {code}");
 
     Ok(Json(PairInitiateResponse {
         pairing_id,
@@ -504,7 +543,7 @@ pub async fn pair_initiate(
 #[derive(Deserialize)]
 pub struct PairConfirmRequest {
     pub pairing_id: String,
-    pub origin: Option<String>,
+    pub public_key: String,
 }
 
 /// `POST /api/pair/confirm` — complete a pairing after dual confirmation.
@@ -513,13 +552,16 @@ pub async fn pair_confirm(
     headers: HeaderMap,
     Json(body): Json<PairConfirmRequest>,
 ) -> Result<Json<PairConfirmResponse>, ApiError> {
-    let origin = resolve_pair_confirm_origin(&headers, body.origin.as_deref())?;
-    let secret = state.pairing.confirm(&body.pairing_id, &origin).map_err(map_pair_confirm_error)?;
+    let origin = extract_origin(&headers)?;
+    state
+        .pairing
+        .confirm_public_key(&body.pairing_id, &origin, &body.public_key)
+        .map_err(map_pair_confirm_error)?;
     let _ = state.app.emit(super::pairing::SETTINGS_STATUS_CHANGED_EVENT, ());
 
     show_pairing_success(&state.app);
 
-    Ok(Json(PairConfirmResponse { secret }))
+    Ok(Json(PairConfirmResponse { paired: true }))
 }
 
 /// `POST /api/localization` — synchronize browser localization to the companion.
@@ -5882,13 +5924,10 @@ pub async fn browse_search_directories(
 
 /// Query parameters for the upload endpoint.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UploadQuery {
     /// Destination path (relative to drive root) where the file will be written.
     pub path: String,
-    /// Browser editor lease context. All three values are required when any is supplied.
-    pub editor_operation_id: Option<String>,
-    pub editor_lock_id: Option<String>,
-    pub editor_lock_capability: Option<String>,
 }
 
 /// Query parameters used to identify the file covered by an edit lock.
@@ -6032,19 +6071,75 @@ pub async fn browse_upload(
     let normalized_path = normalize_drive_relative_path(&drive, &query.path)?;
     let dest = resolve_safe_path_for_new(&base_path, &drive, &query.path)?;
 
-    let has_editor_lock_context =
-        query.editor_operation_id.is_some() || query.editor_lock_id.is_some() || query.editor_lock_capability.is_some();
+    // Read the file and browser editor lease context from the signed multipart body.
+    let mut file_data: Option<Vec<u8>> = None;
+    let mut editor_operation_id: Option<String> = None;
+    let mut editor_lock_id: Option<String> = None;
+    let mut editor_lock_capability: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Invalid multipart data: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "file" => {
+                if file_data.is_some() {
+                    return Err(ApiError::BadRequest("Duplicate 'file' field in multipart data".to_string()));
+                }
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::Internal(format!("Failed to read upload data: {e}")))?;
+                file_data = Some(bytes.to_vec());
+            }
+            "editor_operation_id" => {
+                if editor_operation_id.is_some() {
+                    return Err(ApiError::BadRequest("Duplicate editor lock context".to_string()));
+                }
+                editor_operation_id = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(format!("Invalid editor lock context: {e}")))?,
+                );
+            }
+            "editor_lock_id" => {
+                if editor_lock_id.is_some() {
+                    return Err(ApiError::BadRequest("Duplicate editor lock context".to_string()));
+                }
+                editor_lock_id = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(format!("Invalid editor lock context: {e}")))?,
+                );
+            }
+            "editor_lock_capability" => {
+                if editor_lock_capability.is_some() {
+                    return Err(ApiError::BadRequest("Duplicate editor lock context".to_string()));
+                }
+                editor_lock_capability = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| ApiError::BadRequest(format!("Invalid editor lock context: {e}")))?,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let has_editor_lock_context = editor_operation_id.is_some() || editor_lock_id.is_some() || editor_lock_capability.is_some();
     if has_editor_lock_context {
-        let operation_id = query
-            .editor_operation_id
+        let operation_id = editor_operation_id
             .as_deref()
             .ok_or_else(|| ApiError::BadRequest("Missing browser editor lock context".to_string()))?;
-        let lock_id = query
-            .editor_lock_id
+        let lock_id = editor_lock_id
             .as_deref()
             .ok_or_else(|| ApiError::BadRequest("Missing browser editor lock context".to_string()))?;
-        let lock_capability = query
-            .editor_lock_capability
+        let lock_capability = editor_lock_capability
             .as_deref()
             .ok_or_else(|| ApiError::BadRequest("Missing browser editor lock context".to_string()))?;
         validate_editor_write_target(&dest).await?;
@@ -6063,25 +6158,6 @@ pub async fn browse_upload(
                 ApiError::NotFoundWithCode { .. } => ApiError::not_found_code("Edit lock not found or expired", EDIT_LOCK_LOST_CODE),
                 other => other,
             })?;
-    }
-
-    // Read the file field from the multipart body
-    let mut file_data: Option<Vec<u8>> = None;
-
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::BadRequest(format!("Invalid multipart data: {e}")))?
-    {
-        let name = field.name().unwrap_or("").to_string();
-        if name == "file" {
-            let bytes = field
-                .bytes()
-                .await
-                .map_err(|e| ApiError::Internal(format!("Failed to read upload data: {e}")))?;
-            file_data = Some(bytes.to_vec());
-            break;
-        }
     }
 
     let data = file_data.ok_or_else(|| ApiError::BadRequest("Missing 'file' field in multipart data".to_string()))?;
@@ -6502,19 +6578,17 @@ fn system_time_to_chrono(time: Option<std::time::SystemTime>) -> Option<DateTime
 
 /// Extract the `Origin` header value from a request's headers.
 fn extract_origin(headers: &HeaderMap) -> Result<String, ApiError> {
-    headers
+    let raw_origin = headers
         .get("origin")
-        .and_then(|v| v.to_str().ok())
-        .and_then(auth::normalize_browser_origin)
-        .ok_or_else(|| ApiError::BadRequest("Missing Origin header".to_string()))
-}
-
-fn extract_origin_from_pair_initiate_request(body: &PairInitiateRequest) -> Result<String, ApiError> {
-    extract_normalized_request_origin(body.origin.as_deref(), "Missing origin in pairing request")
-}
-
-fn extract_origin_from_pair_confirm_request(body_origin: Option<&str>) -> Result<String, ApiError> {
-    extract_normalized_request_origin(body_origin, "Missing origin in pairing request")
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::BadRequest("Missing Origin header".to_string()))?;
+    let origin = auth::normalize_browser_origin(raw_origin).ok_or_else(|| ApiError::BadRequest("Invalid Origin header".to_string()))?;
+    if raw_origin != origin {
+        return Err(ApiError::BadRequest(
+            "Origin header must be a serialized browser origin".to_string(),
+        ));
+    }
+    Ok(origin)
 }
 
 fn extract_normalized_request_origin(request_origin: Option<&str>, missing_message: &str) -> Result<String, ApiError> {
@@ -6527,13 +6601,7 @@ fn extract_normalized_request_origin(request_origin: Option<&str>, missing_messa
 
 fn build_pair_status_response(pairing: &PairingState, current_origin: Option<&str>) -> PairStatusResponse {
     let (current_origin_paired, status) = current_origin.map_or((false, PublicPairingStatus::Unpaired), |origin| {
-        let paired = pairing.get_secret_for_origin(origin).is_some();
-        if paired && !pairing.is_origin_paired(origin) {
-            pairing.record_verified_origin(
-                origin,
-                crate::server::pairing::VerifiedOriginRecordReason::RecoveredFromAuthenticatedRequest,
-            );
-        }
+        let paired = pairing.is_origin_paired(origin) && pairing.get_public_key_for_origin(origin).is_some();
 
         let status = if paired {
             PublicPairingStatus::Paired
@@ -6555,10 +6623,6 @@ fn build_pair_status_response(pairing: &PairingState, current_origin: Option<&st
 
 fn resolve_pair_cancel_origin(headers: &HeaderMap, request_origin: Option<&str>) -> Result<String, ApiError> {
     extract_origin(headers).or_else(|_| extract_normalized_request_origin(request_origin, "Missing origin in pairing cancel request"))
-}
-
-fn resolve_pair_confirm_origin(headers: &HeaderMap, request_origin: Option<&str>) -> Result<String, ApiError> {
-    extract_origin(headers).or_else(|_| extract_origin_from_pair_confirm_request(request_origin))
 }
 
 fn resolve_pair_status_origin(headers: &HeaderMap, request_origin: Option<&str>) -> Result<String, ApiError> {
@@ -7291,6 +7355,32 @@ async fn rename_noreplace(_source: &FsPath, _destination: &FsPath) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn upload_query_rejects_editor_lock_credentials_in_url() {
+        use axum::{
+            body::Body,
+            extract::Query,
+            http::{Request, StatusCode},
+            routing::post,
+            Router,
+        };
+        use tower::ServiceExt;
+
+        let app = Router::new().route("/upload", post(|Query(_query): Query<super::UploadQuery>| async { StatusCode::OK }));
+        let response = app
+            .oneshot(
+                Request::post(
+                    "/upload?path=notes%2Freport.txt&editor_lock_id=lock&editor_lock_capability=secret&editor_operation_id=operation",
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn listing_feedback_is_retained_until_manager_shutdown() {
         let temporary = tempfile::tempdir().unwrap();
@@ -8155,12 +8245,12 @@ mod tests {
         map_local_archive_error, map_temporary_archive_error, normalize_drive_relative_path, normalize_windows_display_path,
         replay_transfer_outcome, reserve_transfer_receipt, reset_inspection_resolver_call_count, resolve_companion_archive_topology,
         resolve_companion_creation_coordinator, resolve_companion_extraction_coordinator, resolve_companion_inspection_coordinator,
-        resolve_local_archive_inspection_coordinator, resolve_pair_cancel_origin, resolve_pair_confirm_origin, resolve_pair_status_origin,
-        transfer_receipt_error, validate_editor_write_target, viewer_archive_member, write_local_archive_member_chunk,
-        ArchiveCreationAdapterBinding, ArchiveCreationMemberCompletion, ArchiveCreationRelay, ArchiveExtractionRelay, ArchiveListQuery,
-        ArchiveMemberQuery, ArchiveRelayBinding, ArchiveRelayFailure, ArchiveRelayTransport, CompanionArchiveCreationPlan,
-        CompanionArchiveExtractionPlan, CopyMoveRequest, FixtureArchiveCreationInvocation, LocalPromotionOutcome, LocalTransferWriteError,
-        StreamTransferQuery, TransferCancellationReservation, TransferReceiptLookup, TransferReceiptOutcome, TransferReceiptReservation,
+        resolve_local_archive_inspection_coordinator, resolve_pair_cancel_origin, resolve_pair_status_origin, transfer_receipt_error,
+        validate_editor_write_target, viewer_archive_member, write_local_archive_member_chunk, ArchiveCreationAdapterBinding,
+        ArchiveCreationMemberCompletion, ArchiveCreationRelay, ArchiveExtractionRelay, ArchiveListQuery, ArchiveMemberQuery,
+        ArchiveRelayBinding, ArchiveRelayFailure, ArchiveRelayTransport, CompanionArchiveCreationPlan, CompanionArchiveExtractionPlan,
+        CopyMoveRequest, FixtureArchiveCreationInvocation, LocalPromotionOutcome, LocalTransferWriteError, StreamTransferQuery,
+        TransferCancellationReservation, TransferReceiptLookup, TransferReceiptOutcome, TransferReceiptReservation,
         ARCHIVE_RELAY_ACKNOWLEDGEMENT_ATTEMPTS, INSPECTION_RESOLVER_TEST_LOCK,
     };
     #[cfg(unix)]
@@ -10985,12 +11075,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_pair_confirm_origin_falls_back_to_request_body() {
+    fn ecdsa_pairing_requires_the_browser_origin_header() {
         let headers = HeaderMap::new();
+        assert!(super::extract_origin(&headers).is_err());
 
-        let origin = resolve_pair_confirm_origin(&headers, Some("https://fallback.example")).unwrap();
-
-        assert_eq!(origin, "https://fallback.example");
+        let mut non_serialized = HeaderMap::new();
+        non_serialized.insert("origin", "https://Sambee.Example".parse().unwrap());
+        assert!(super::extract_origin(&non_serialized).is_err());
     }
 
     #[test]

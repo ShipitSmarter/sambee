@@ -146,6 +146,7 @@ import {
   readFileBrowserPaneModePreference,
   readSelectedConnectionIdPreference,
   setFileBrowserPaneModePreference,
+  shouldApplyLiveDirectoryChange,
   shouldUseTouchSelectionControls,
   shouldUseTouchTabControls,
   useQuickBarKeyboardHints,
@@ -188,6 +189,7 @@ const FULL_ARCHIVE_EXTRACTION_SCOPE: ArchiveExtractionScope = { kind: "archive" 
 const SERVER_WEBSOCKET_RECONNECT_DELAYS_MS = [500, 1_000, 2_000, 5_000] as const;
 const COMPANION_WEBSOCKET_RECONNECT_DELAY_MS = 5_000;
 const COMPANION_WEBSOCKET_CONNECT_TIMEOUT_MS = 15_000;
+const COMPANION_WEBSOCKET_AUTH_TIMEOUT_MS = 4_500;
 const DIRECTORY_SUBSCRIPTION_ACK_TIMEOUT_MS = 30_000;
 const TRANSFER_NOTICE_AUTOHIDE_MS = NOTICE_DURATION_MS.information;
 
@@ -2195,6 +2197,9 @@ const BrowserWorkspace = React.memo(function BrowserWorkspace({ params, location
    * the socket would leak. `disposed` prevents reconnection after unmount.
    */
   const handleRealtimeDirectoryChange = (change: DirectoryChange) => {
+    if (!shouldApplyLiveDirectoryChange(change.connectionId, getConfirmedCurrentUserSetting("browser.live_directory_updates"))) {
+      return;
+    }
     const deferReload = deferDirectoryChange(change.connectionId, change.path);
     leftPane.handleDirectoryChanged(change, { invalidateOnly: deferReload });
     rightPane.handleDirectoryChanged(change, { invalidateOnly: deferReload });
@@ -2410,9 +2415,8 @@ const BrowserWorkspace = React.memo(function BrowserWorkspace({ params, location
   /**
    * Companion WebSocket for real-time local drive change notifications.
    *
-   * Only connects when the companion is paired. Uses HMAC query-param auth
-   * since the browser WebSocket API does not support custom headers.
-   * Reconnects independently from the server WebSocket.
+   * Uses a signed ECDSA authenticate frame before processing subscriptions.
+   * The browser WebSocket API cannot set upgrade headers, so credentials stay off the URL.
    */
   // biome-ignore lint/correctness/useExhaustiveDependencies: handleDirectoryChanged refs are stable; companion/local pane state drives connect/disconnect.
   useEffect(() => {
@@ -2421,11 +2425,19 @@ const BrowserWorkspace = React.memo(function BrowserWorkspace({ params, location
     let disposed = false;
     let activeWs: WebSocket | null = null;
     let connectTimeoutId: number | null = null;
+    let authTimeoutId: number | null = null;
 
     const clearConnectTimeout = () => {
       if (connectTimeoutId !== null) {
         window.clearTimeout(connectTimeoutId);
         connectTimeoutId = null;
+      }
+    };
+
+    const clearAuthTimeout = () => {
+      if (authTimeoutId !== null) {
+        window.clearTimeout(authTimeoutId);
+        authTimeoutId = null;
       }
     };
 
@@ -2449,6 +2461,7 @@ const BrowserWorkspace = React.memo(function BrowserWorkspace({ params, location
       logger.info("Connecting to companion WebSocket", { wsUrl: getSafeWebSocketLogUrl(wsUrl) }, "websocket");
       const ws = new WebSocket(wsUrl);
       activeWs = ws;
+      let authenticated = false;
 
       const connectStartedAt = Date.now();
       clearConnectTimeout();
@@ -2474,13 +2487,44 @@ const BrowserWorkspace = React.memo(function BrowserWorkspace({ params, location
           ws.close();
           return;
         }
-        logger.info("Companion WebSocket connected", {}, "websocket");
-        companionWsRef.current = ws;
-        setCompanionDirectoryWs(ws);
+        authTimeoutId = window.setTimeout(() => {
+          if (disposed || activeWs !== ws) return;
+          logger.warn("Companion WebSocket authentication timed out", undefined, "websocket");
+          ws.close();
+        }, COMPANION_WEBSOCKET_AUTH_TIMEOUT_MS);
+        void companionSession
+          .buildWebSocketAuthFrame(wsUrl)
+          .then((frame) => {
+            if (disposed || activeWs !== ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(frame);
+          })
+          .catch(() => {
+            logger.warn("Companion WebSocket authentication frame could not be created", undefined, "websocket");
+            ws.close();
+          });
       };
 
       ws.onmessage = (event) => {
         if (disposed || activeWs !== ws) return;
+        if (!authenticated) {
+          let authenticationReply: { type?: unknown };
+          try {
+            authenticationReply = JSON.parse(event.data as string) as { type?: unknown };
+          } catch {
+            ws.close();
+            return;
+          }
+          if (authenticationReply.type !== "authenticated") {
+            ws.close();
+            return;
+          }
+          clearAuthTimeout();
+          authenticated = true;
+          logger.info("Companion WebSocket authenticated", {}, "websocket");
+          companionWsRef.current = ws;
+          setCompanionDirectoryWs(ws);
+          return;
+        }
         const message = parseRealtimeMessage(event.data);
         if (!message) {
           logger.warn("Ignoring malformed companion WebSocket message", undefined, "websocket");
@@ -2501,6 +2545,7 @@ const BrowserWorkspace = React.memo(function BrowserWorkspace({ params, location
 
       ws.onclose = () => {
         clearSocketSubscriptions(ws);
+        clearAuthTimeout();
         if (activeWs !== ws) return;
         clearConnectTimeout();
         if (disposed) {
@@ -2530,6 +2575,7 @@ const BrowserWorkspace = React.memo(function BrowserWorkspace({ params, location
     return () => {
       disposed = true;
       clearConnectTimeout();
+      clearAuthTimeout();
       if (companionReconnectRef.current) {
         clearTimeout(companionReconnectRef.current);
         companionReconnectRef.current = null;

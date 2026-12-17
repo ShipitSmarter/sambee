@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   identity: null as null | (() => void),
   clear: null as null | (() => void),
   authenticated: true,
-  hasSecret: true,
+  hasSigningKey: true,
 }));
 vi.mock("../api", () => ({ default: { getCompanionSettingsMetadata: mocks.metadata, issueCompanionSettingsGrant: mocks.grant } }));
 vi.mock("../companion", async (importOriginal) => ({
@@ -38,7 +38,7 @@ vi.mock("../authSession", () => ({
     subscribeToBootstrap: () => vi.fn(),
   },
 }));
-vi.mock("../companionSession", () => ({ companionSession: { hasSecret: () => mocks.hasSecret, subscribe: () => vi.fn() } }));
+vi.mock("../companionSession", () => ({ companionSession: { hasSigningKey: () => mocks.hasSigningKey, subscribe: () => vi.fn() } }));
 vi.mock("../logger", () => ({ logger: { initializeBackendTracing: vi.fn().mockResolvedValue(undefined) } }));
 
 import { emitBackendRecoveryConfirmed } from "../backendRecoveryEvents";
@@ -89,7 +89,7 @@ describe("shared Companion settings lifecycle", () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
     mocks.authenticated = true;
-    mocks.hasSecret = true;
+    mocks.hasSigningKey = true;
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
     mocks.metadata.mockResolvedValue(metadata());
     mocks.status.mockResolvedValue(status());
@@ -113,7 +113,7 @@ describe("shared Companion settings lifecycle", () => {
   });
 
   it("does not request settings without a stored pairing secret", async () => {
-    mocks.hasSecret = false;
+    mocks.hasSigningKey = false;
     companionSettingsSync.start();
     await settle();
     await vi.advanceTimersByTimeAsync(120_000);

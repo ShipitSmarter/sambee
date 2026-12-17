@@ -42,6 +42,7 @@ import { classifyFileFailure, type FileFailureKind, getApiErrorMessage, getStora
 import { getAllViewerIds, getCompatibleViewerIds, getFileTypeByExtension, isImageFile, type ViewerId } from "../../utils/FileTypeRegistry";
 import { getArchiveMemberUnavailableMessageKey, getFileRowIdentity, isShortcutFile } from "../../utils/fileEntries";
 import { compareLocalizedStrings } from "../../utils/localeFormatting";
+import { randomUuid } from "../../utils/randomUuid";
 import { getConnectionById, isConnectionReadOnly } from "./access";
 import {
   createContentItem,
@@ -247,7 +248,7 @@ function archiveLocationsMatch(left: ArchiveLocation | null, right: ArchiveLocat
 
 /** Generate a unique viewer session id for logging. */
 const createViewerSessionId = (): string => {
-  const randomPart = Math.random().toString(36).slice(2, 10);
+  const randomPart = randomUuid().slice(0, 8);
   return `${Date.now().toString(36)}-${randomPart}`;
 };
 

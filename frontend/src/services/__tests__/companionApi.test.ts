@@ -46,6 +46,7 @@ const companionResponseInterceptors = vi.mocked(mockAxiosInstance.interceptors.r
 describe("Companion API", () => {
   beforeEach(() => {
     localStorage.clear();
+    companionSession.clearPairing();
     vi.clearAllMocks();
 
     // Mock window.location.origin
@@ -57,6 +58,31 @@ describe("Companion API", () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("signs the serialized JSON bytes that Axios sends", async () => {
+    const { AxiosHeaders, default: axiosActual } = await vi.importActual<typeof import("axios")>("axios");
+    assert(companionRequestInterceptor);
+    const body = { path: "files/report.txt", overwrite: false };
+    const serialized = JSON.stringify(body);
+    const signing = vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValue({
+      "X-Companion-Key": "key",
+      "X-Companion-Signature": "signature",
+      "X-Companion-Timestamp": "1",
+      "X-Companion-Nonce": "nonce",
+      "X-Companion-Body-SHA256": "digest",
+    });
+    const config = await companionRequestInterceptor({
+      method: "post",
+      url: "/browse/c/create",
+      headers: new AxiosHeaders({ "Content-Type": "application/json" }),
+      data: body,
+    });
+    const transformed = (
+      axiosActual.defaults.transformRequest as Array<(data: unknown, headers: InstanceType<typeof AxiosHeaders>) => unknown>
+    ).reduce((data, transform) => transform.call(config, data, new AxiosHeaders({ "Content-Type": "application/json" })), body as unknown);
+    expect(transformed).toBe(serialized);
+    expect(signing).toHaveBeenCalledWith("post", expect.any(String), serialized);
   });
 
   it.each([
@@ -100,7 +126,13 @@ describe("Companion API", () => {
       assert(companionResponseInterceptors?.[0]);
       assert(companionResponseInterceptors?.[1]);
       const debug = vi.spyOn(logger, "debug").mockImplementation(() => undefined);
-      vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValue({ "X-Companion-Secret": "private-signature" });
+      vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValue({
+        "X-Companion-Key": "private-public-key",
+        "X-Companion-Signature": "private-signature",
+        "X-Companion-Timestamp": "1",
+        "X-Companion-Nonce": "private-nonce",
+        "X-Companion-Body-SHA256": "private-body-hash",
+      });
       vi.spyOn(performance, "now").mockReturnValueOnce(100).mockReturnValue(125);
       const config = await companionRequestInterceptor({
         method: "get",
@@ -141,7 +173,7 @@ describe("Companion API", () => {
 
   describe("getCompanionUri()", () => {
     it("does not send URI themes after pairing", async () => {
-      localStorage.setItem("companion_secret", "shared-secret");
+      await companionSession.storePairing();
       mockAxiosInstance.post.mockResolvedValueOnce({ data: { uri_token: "paired-token", expires_in: 60 } } as AxiosResponse);
       const uri = await apiService.getCompanionUri(
         "conn-1",

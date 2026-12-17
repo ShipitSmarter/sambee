@@ -354,8 +354,14 @@ pub struct ArchiveExecutionProgress {
 mod tests {
     use super::{
         ArchiveV2ExecutionCancellationRequest, ArchiveV2ExecutionDecisionRequest, ArchiveV2ExecutionStartRequest,
-        ArchiveV2RelayCreationRequest, ArchiveV2RelayExtractionRequest,
+        ArchiveV2RelayCreationRequest, ArchiveV2RelayExtractionRequest, PairConfirmResponse,
     };
+
+    #[test]
+    fn ecdsa_pair_confirmation_returns_no_reusable_secret() {
+        let response = PairConfirmResponse { paired: true };
+        assert_eq!(serde_json::to_value(response).unwrap(), serde_json::json!({ "paired": true }));
+    }
 
     #[test]
     fn accepts_only_strict_v2_direct_local_execution_requests() {
@@ -536,7 +542,7 @@ pub struct PairInitiateResponse {
 /// Response from `POST /api/pair/confirm`.
 #[derive(Debug, Serialize)]
 pub struct PairConfirmResponse {
-    pub secret: String,
+    pub paired: bool,
 }
 
 /// Public pairing status for the current browser origin.

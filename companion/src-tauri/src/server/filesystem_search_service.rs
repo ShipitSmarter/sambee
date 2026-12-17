@@ -759,8 +759,9 @@ mod tests {
 
     #[tokio::test]
     async fn paired_http_search_streams_and_disconnect_releases_slot_after_cleanup() {
-        use hmac::{Hmac, Mac};
-        use sha2::Sha256;
+        use base64::Engine;
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        use sha2::{Digest, Sha256};
         use std::time::{SystemTime, UNIX_EPOCH};
 
         const ORIGIN: &str = "https://search-test.example";
@@ -775,10 +776,12 @@ mod tests {
         let drive = format!("search-http-{}", uuid::Uuid::new_v4());
         super::super::drives::register_test_drive_path(drive.clone(), root);
 
+        let signing_key = SigningKey::from_bytes((&[21u8; 32]).into()).unwrap();
+        let public_key = base64::engine::general_purpose::STANDARD.encode(signing_key.verifying_key().to_encoded_point(false).as_bytes());
         let pairing = Arc::new(super::super::pairing::PairingState::new_with_memory_keychain());
-        let (id, _, _) = pairing.initiate(&"ab".repeat(32), ORIGIN).unwrap();
+        let (id, _, _) = pairing.initiate_with_public_key(&"ab".repeat(32), &public_key, ORIGIN).unwrap();
         pairing.companion_confirm(&id).unwrap();
-        let secret = pairing.confirm(&id, ORIGIN).unwrap();
+        pairing.confirm_public_key(&id, ORIGIN, &public_key).unwrap();
         let manager = super::super::directory_manager::LocalDirectoryManager::new(directory.path().join("cache")).unwrap();
         let policy = super::super::directory_policy::DirectoryPolicyState::open(directory.path().join("policy"), &manager).unwrap();
         let admission = super::super::filesystem_search_admission::SearchAdmission::default();
@@ -812,21 +815,28 @@ mod tests {
             "query": "*.txt", "case_sensitive": false, "folder_depth": "recursive",
             "item_type": "files", "search_archives": false
         });
+        let body_bytes = serde_json::to_vec(&body).unwrap();
         let send = |valid: bool| {
             let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs().to_string();
-            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-            mac.update(format!("{ORIGIN}\n{timestamp}\nPOST\n{path}").as_bytes());
+            let nonce = base64::engine::general_purpose::STANDARD.encode(uuid::Uuid::new_v4().as_bytes());
+            let body_hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(&body_bytes));
+            let payload = format!("{ORIGIN}\n{timestamp}\n{nonce}\nPOST\n{path}\n{body_hash}");
+            let signed: Signature = signing_key.sign(payload.as_bytes());
             let signature = if valid {
-                hex::encode(mac.finalize().into_bytes())
+                base64::engine::general_purpose::STANDARD.encode(signed.to_bytes())
             } else {
                 "invalid".to_owned()
             };
             client
                 .post(&url)
                 .header("origin", ORIGIN)
+                .header("content-type", "application/json")
+                .header("x-companion-key", &public_key)
+                .header("x-companion-signature", signature)
                 .header("x-companion-timestamp", timestamp)
-                .header("x-companion-secret", signature)
-                .json(&body)
+                .header("x-companion-nonce", nonce)
+                .header("x-companion-body-sha256", body_hash)
+                .body(body_bytes.clone())
                 .send()
         };
         assert_eq!(send(false).await.unwrap().status(), reqwest::StatusCode::FORBIDDEN);

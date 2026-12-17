@@ -537,7 +537,6 @@ describe("API Service", () => {
   });
 
   it.each(["copy", "move"] as const)("routes a cross-drive local %s through the Companion endpoint", async (operation) => {
-    localStorage.setItem("companion_secret", "test-companion-secret");
     mockAxiosInstance.post.mockResolvedValue({
       data: { status: "completed", replaced: false, effects: { source: "unchanged", destination: "mutated" } },
     } as AxiosResponse);
@@ -780,8 +779,9 @@ describe("API Service", () => {
     expect(click).toHaveBeenCalledOnce();
   });
 
-  it("issues a signed companion intent for a local ZIP member without fetching bytes", async () => {
-    const sign = vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValueOnce({ "X-Companion-Secret": "signed" });
+  it("signs the exact JSON bytes sent by a direct Companion fetch", async () => {
+    const body = JSON.stringify({ drive: "test", path: "files.zip", member_path: "inner/report.txt" });
+    const sign = vi.spyOn(companionSession, "getSigningHeaders");
     const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (this: HTMLAnchorElement) {
       expect(this.href).toBe("http://localhost:21549/api/download-intents/local-token");
     });
@@ -789,21 +789,40 @@ describe("API Service", () => {
 
     await apiService.downloadArchiveMember("local-drive:test", "files.zip", "inner/report.txt", "report.txt");
 
-    expect(sign).toHaveBeenCalledOnce();
-    expect(fetchMock).toHaveBeenCalledWith(
-      "http://localhost:21549/api/download-intents",
-      expect.objectContaining({
-        method: "POST",
-        body: JSON.stringify({ drive: "test", path: "files.zip", member_path: "inner/report.txt" }),
-      })
+    const [requestUrl, requestInit] = fetchMock.mock.calls[0]!;
+    expect(requestInit?.body).toBe(body);
+    expect(sign).toHaveBeenCalledWith("POST", "http://localhost:21549/api/download-intents", body);
+    const headers = requestInit?.headers as Record<string, string>;
+    const decodeBase64 = (value: string) => Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+    const publicKey = await crypto.subtle.importKey(
+      "raw",
+      decodeBase64(headers["X-Companion-Key"]!).buffer,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
     );
+    const bodyHash = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(body)))));
+    expect(headers["X-Companion-Body-SHA256"]).toBe(bodyHash);
+    const canonical = `${window.location.origin}\n${headers["X-Companion-Timestamp"]}\n${headers["X-Companion-Nonce"]}\nPOST\n/api/download-intents\n${bodyHash}`;
+    await expect(
+      crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        publicKey,
+        decodeBase64(headers["X-Companion-Signature"]!).buffer,
+        new TextEncoder().encode(canonical)
+      )
+    ).resolves.toBe(true);
+    expect(requestUrl).toBe("http://localhost:21549/api/download-intents");
     expect(click).toHaveBeenCalledOnce();
   });
 
   it("authenticates local selection ZIPs with both Companion and backend sessions", async () => {
     vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValueOnce({
-      "X-Companion-Secret": "signed",
+      "X-Companion-Key": "public-key",
+      "X-Companion-Signature": "signature",
       "X-Companion-Timestamp": "123",
+      "X-Companion-Nonce": "nonce",
+      "X-Companion-Body-SHA256": "body-hash",
     });
     vi.spyOn(authSession, "getAccessToken").mockReturnValueOnce("backend-token");
     fetchMock.mockResolvedValueOnce(new Response(new Blob(["zip"]), { status: 200 }));
@@ -815,14 +834,25 @@ describe("API Service", () => {
       "http://localhost:21549/api/browse/test/download-selection",
       expect.objectContaining({
         method: "POST",
-        headers: expect.objectContaining({ Authorization: "Bearer backend-token", "X-Companion-Secret": "signed" }),
+        body: JSON.stringify(["folder"]),
+        headers: expect.objectContaining({
+          Authorization: "Bearer backend-token",
+          "X-Companion-Key": "public-key",
+          "X-Companion-Signature": "signature",
+        }),
       })
     );
     expect(save).toHaveBeenCalledWith(expect.any(Blob), "Sambee-download.zip");
   });
 
   it("authenticates local ZIP-member selection with both sessions", async () => {
-    vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValueOnce({ "X-Companion-Secret": "signed" });
+    vi.spyOn(companionSession, "getSigningHeaders").mockResolvedValueOnce({
+      "X-Companion-Key": "public-key",
+      "X-Companion-Signature": "signature",
+      "X-Companion-Timestamp": "123",
+      "X-Companion-Nonce": "nonce",
+      "X-Companion-Body-SHA256": "body-hash",
+    });
     vi.spyOn(authSession, "getAccessToken").mockReturnValueOnce("backend-token");
     fetchMock.mockResolvedValueOnce(new Response(new Blob(["zip"]), { status: 200 }));
     const save = vi.spyOn(apiService, "saveDownloadBlob").mockImplementation(() => {});
@@ -833,8 +863,12 @@ describe("API Service", () => {
       "http://localhost:21549/api/browse/test/archive/download-selection",
       expect.objectContaining({
         method: "POST",
-        body: '{"archive_path":"source.zip","paths":["folder"]}',
-        headers: expect.objectContaining({ Authorization: "Bearer backend-token", "X-Companion-Secret": "signed" }),
+        body: JSON.stringify({ archive_path: "source.zip", paths: ["folder"] }),
+        headers: expect.objectContaining({
+          Authorization: "Bearer backend-token",
+          "X-Companion-Key": "public-key",
+          "X-Companion-Signature": "signature",
+        }),
       })
     );
     expect(save).toHaveBeenCalledWith(expect.any(Blob), "Sambee-download.zip");
@@ -1058,7 +1092,6 @@ describe("API Service", () => {
   });
 
   it.each(["copy", "move"] as const)("routes a mixed-provider %s facade call through the staged relay", async (operation) => {
-    localStorage.setItem("companion_secret", "test-companion-secret");
     mockAxiosInstance.delete.mockResolvedValue({});
     mockAxiosInstance.get.mockResolvedValue({
       data: { name: "source.txt", path: "source.txt", type: FileType.FILE, size: 0, is_readable: true, is_hidden: false },
@@ -1090,7 +1123,6 @@ describe("API Service", () => {
   });
 
   it("retains a mixed-provider source when deletion fails after destination publication", async () => {
-    localStorage.setItem("companion_secret", "test-companion-secret");
     mockAxiosInstance.get.mockResolvedValue({
       data: { name: "source.txt", path: "source.txt", type: FileType.FILE, size: 0, is_readable: true, is_hidden: false },
     } as AxiosResponse);
@@ -1749,7 +1781,6 @@ describe("API Service", () => {
           is_hidden: false,
         },
       };
-      localStorage.setItem("companion_secret", "test-companion-secret");
       mockAxiosInstance.get.mockResolvedValueOnce({ data: resolution } as AxiosResponse);
 
       const result = await apiService.resolveLocalActivation("local-drive:c", "Links/report.lnk");
@@ -1770,7 +1801,6 @@ describe("API Service", () => {
           },
         ],
       };
-      localStorage.setItem("companion_secret", "test-companion-secret");
       mockAxiosInstance.get.mockResolvedValueOnce({ data: listing } as AxiosResponse);
 
       const result = await apiService.listLocalLinkTargets("local-drive:c", "Links");
@@ -1783,7 +1813,6 @@ describe("API Service", () => {
     });
 
     it("starts a direct-local archive creation lifecycle execution", async () => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       mockAxiosInstance.post.mockResolvedValueOnce({
         data: { execution_id: "create-1", kind: "create", phase: "accepted", revision: 1, cancellation_requested: false },
       } as AxiosResponse);
@@ -1803,7 +1832,6 @@ describe("API Service", () => {
     });
 
     it("authenticates SMB-to-local archive extraction with the browser token", async () => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       authSession.setAuthenticated({ access_token: "browser-token", token_type: "bearer", username: "testuser" }, false);
       mockAxiosInstance.post.mockResolvedValueOnce({ data: { members_completed: 1 } } as AxiosResponse);
 
@@ -1817,7 +1845,6 @@ describe("API Service", () => {
     });
 
     it("retries local archive cancellation after a stale progress revision", async () => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       mockAxiosInstance.post.mockRejectedValueOnce({ response: { status: 409 } }).mockResolvedValueOnce({
         data: { execution_id: "create-1", kind: "create", phase: "streaming", revision: 3, cancellation_requested: true },
       } as AxiosResponse);
@@ -1844,6 +1871,57 @@ describe("API Service", () => {
       expect(url).toContain("/viewer/conn1/file");
       expect(url).toContain("path=%2Ftest.pdf");
       expect(url).not.toContain("token=");
+    });
+
+    it("requests a one-use ticket for a local viewer URL through signed JSON", async () => {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ ticket: "single-use-ticket" }),
+      });
+
+      const url = await apiService.getViewUrl("local-drive:c", "/test.pdf");
+
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const [requestUrl, requestInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(requestUrl).toBe("http://localhost:21549/api/viewer/tickets");
+      expect(requestInit.method).toBe("POST");
+      const requestBody = JSON.stringify(JSON.parse(requestInit.body as string));
+      const headers = requestInit.headers as Record<string, string>;
+      expect(requestInit.body).toBe(requestBody);
+      expect(headers).toEqual(
+        expect.objectContaining({
+          "Content-Type": "application/json",
+          "X-Companion-Key": expect.any(String),
+          "X-Companion-Signature": expect.any(String),
+        })
+      );
+      expect(JSON.parse(requestBody)).toEqual({
+        method: "GET",
+        path_and_query: "/api/viewer/c/file?path=%2Ftest.pdf",
+      });
+      const decodeBase64 = (value: string) => Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+      const publicKey = await crypto.subtle.importKey(
+        "raw",
+        decodeBase64(headers["X-Companion-Key"]!).buffer as ArrayBuffer,
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["verify"]
+      );
+      const bodyHash = btoa(
+        String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(requestBody))))
+      );
+      expect(headers["X-Companion-Body-SHA256"]).toBe(bodyHash);
+      const canonical = `${window.location.origin}\n${headers["X-Companion-Timestamp"]}\n${headers["X-Companion-Nonce"]}\nPOST\n/api/viewer/tickets\n${bodyHash}`;
+      await expect(
+        crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          publicKey,
+          decodeBase64(headers["X-Companion-Signature"]!).buffer as ArrayBuffer,
+          new TextEncoder().encode(canonical)
+        )
+      ).resolves.toBe(true);
+      expect(url).toBe("http://localhost:21549/api/viewer/c/file?path=%2Ftest.pdf&ticket=single-use-ticket");
+      expect(url).not.toMatch(/hmac|signature|secret|companion-key/i);
     });
 
     it("getDownloadUrl() constructs a token-free server URL", async () => {
@@ -1898,7 +1976,6 @@ describe("API Service", () => {
     });
 
     it("uses the Companion raw archive-member contract for local drives", async () => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       mockAxiosInstance.get.mockResolvedValueOnce({ data: new Blob(["archive"]), headers: {} } as AxiosResponse);
 
       await apiService.getArchiveMember("local-drive:c", "photos.zip", "photos/image.png", {
@@ -1920,7 +1997,6 @@ describe("API Service", () => {
     });
 
     it.each(["conn1", "local-drive:c"])("preserves configured conversion-limit errors for %s", async (connectionId) => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       const data = { detail: "PDF exceeds the configured source size limit" };
       mockAxiosInstance.get.mockRejectedValueOnce({
         isAxiosError: true,
@@ -1935,7 +2011,6 @@ describe("API Service", () => {
     });
 
     it.each(["conn1", "local-drive:c"])("returns large archive preview content for %s", async (connectionId) => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       const blob = new Blob([new Uint8Array(6 * 1024 * 1024)]);
       mockAxiosInstance.get.mockResolvedValueOnce({ data: blob, headers: {} } as AxiosResponse);
 
@@ -1968,6 +2043,104 @@ describe("API Service", () => {
     it("supportsEditLocks() reports server and Companion-local support", () => {
       expect(apiService.supportsEditLocks("conn1")).toBe(true);
       expect(apiService.supportsEditLocks("local-drive:c")).toBe(true);
+    });
+
+    it("rejects an oversized Companion upload before serializing or signing its multipart body", async () => {
+      const blob = new Blob([]);
+      Object.defineProperty(blob, "size", { configurable: true, value: 10 * 1024 * 1024 + 1 });
+      const requestClone = vi.spyOn(Request.prototype, "clone");
+      const digest = vi.spyOn(crypto.subtle, "digest");
+      const signing = vi.spyOn(companionSession, "getSigningHeaders");
+
+      await expect(apiService.writeFile("local-drive:test", "/notes/large.bin", blob, "large.bin")).rejects.toThrow(
+        /Companion uploads support files up to 9 MiB.*10 MiB.*Reduce the file size/i
+      );
+
+      expect(requestClone).not.toHaveBeenCalled();
+      expect(digest).not.toHaveBeenCalled();
+      expect(signing).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("rejects Companion multipart bodies over the authenticated request limit after serialization", async () => {
+      const requestClone = vi.spyOn(Request.prototype, "clone");
+      const digest = vi.spyOn(crypto.subtle, "digest");
+      const signing = vi.spyOn(companionSession, "getSigningHeaders");
+
+      await expect(
+        apiService.writeTextWithEditLock("local-drive:test", "/notes/large.bin", "x", {
+          lock_id: "lock-id",
+          lock_capability: "x".repeat(10 * 1024 * 1024),
+          operation_id: "operation-id",
+        })
+      ).rejects.toThrow(/serialized.*multipart body.*10 MiB.*Reduce the file size/i);
+
+      expect(requestClone).toHaveBeenCalledOnce();
+      expect(digest).not.toHaveBeenCalled();
+      expect(signing).not.toHaveBeenCalled();
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("signs the exact multipart bytes sent for a Companion upload", async () => {
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
+
+      await apiService.writeFile("local-drive:test", "/notes/report.bin", new Blob([new Uint8Array([0, 255, 13, 10, 128])]), "report.bin");
+
+      const request = fetchMock.mock.calls[0]?.[0];
+      expect(request).toBeInstanceOf(Request);
+      const sentRequest = request as Request;
+      expect(sentRequest.method).toBe("POST");
+      const url = new URL(sentRequest.url);
+      expect(url.pathname).toBe("/api/browse/test/upload");
+      expect(url.searchParams.get("path")).toBe("/notes/report.bin");
+      expect([...url.searchParams.keys()]).toEqual(["path"]);
+      expect(url.href).not.toMatch(/(?:token|secret|hmac|signature|ticket|credential)=/i);
+
+      const sentBody = await sentRequest.clone().arrayBuffer();
+      const headers = sentRequest.headers;
+      const decodeBase64 = (value: string) => Uint8Array.from(atob(value), (character) => character.charCodeAt(0));
+      const publicKey = await crypto.subtle.importKey(
+        "raw",
+        decodeBase64(headers.get("X-Companion-Key")!).buffer as ArrayBuffer,
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["verify"]
+      );
+      const bodyHash = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", sentBody))));
+      expect(headers.get("X-Companion-Body-SHA256")).toBe(bodyHash);
+      const canonical = `${window.location.origin}\n${headers.get("X-Companion-Timestamp")}\n${headers.get("X-Companion-Nonce")}\nPOST\n${url.pathname}?${url.searchParams.toString()}\n${bodyHash}`;
+      await expect(
+        crypto.subtle.verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          publicKey,
+          decodeBase64(headers.get("X-Companion-Signature")!).buffer as ArrayBuffer,
+          new TextEncoder().encode(canonical)
+        )
+      ).resolves.toBe(true);
+    });
+
+    it("keeps local edit-lock capabilities out of the Companion upload URL", async () => {
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
+
+      await apiService.writeTextWithEditLock("local-drive:test", "/notes/report.txt", "saved", {
+        lock_id: "lock-id-secret",
+        lock_capability: "lock-capability-secret",
+        operation_id: "operation-id-secret",
+      });
+
+      const request = fetchMock.mock.calls[0]?.[0] as Request;
+      const url = new URL(request.url);
+      expect([...url.searchParams.keys()]).toEqual(["path"]);
+      expect(url.href).not.toContain("lock-id-secret");
+      expect(url.href).not.toContain("lock-capability-secret");
+      expect(url.href).not.toContain("operation-id-secret");
+      const multipart = await request.clone().text();
+      expect(multipart).toContain("editor_lock_id");
+      expect(multipart).toContain("lock-id-secret");
+      expect(multipart).toContain("editor_lock_capability");
+      expect(multipart).toContain("lock-capability-secret");
+      expect(multipart).toContain("editor_operation_id");
+      expect(multipart).toContain("operation-id-secret");
     });
 
     it("saveTextFile() uploads text content to the same path", async () => {
@@ -2106,7 +2279,6 @@ describe("API Service", () => {
       { status: 404, shape: "top-level", connectionId: "conn1" },
       { status: 403, shape: "top-level", connectionId: "local-drive:c" },
     ])("classifies a $status heartbeat response with a $shape lock-loss code", async ({ status, shape, connectionId }) => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       const detail = { code: "edit_lock_lost" };
       mockAxiosInstance.post.mockRejectedValueOnce({
         isAxiosError: true,
@@ -2186,7 +2358,6 @@ describe("API Service", () => {
     });
 
     it("getEditLockStatus() reads Companion-local lock state", async () => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       mockAxiosInstance.get.mockResolvedValueOnce({ data: { locked: true, locked_by: "alice" } } as AxiosResponse);
 
       const result = await apiService.getEditLockStatus("local-drive:c", "/docs/readme.md");
@@ -2199,7 +2370,6 @@ describe("API Service", () => {
     });
 
     it("edit lock mutations use Companion-local routes", async () => {
-      localStorage.setItem("companion_secret", "test-companion-secret");
       const lockInfo = {
         lock_id: "lock-1",
         lock_capability: "cap-1",

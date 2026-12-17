@@ -139,6 +139,9 @@ export const LOCAL_DRIVES_PAGE_COPY = {
   get pairingTestUnavailable() {
     return translate("settings.localDrives.pairingTestUnavailable");
   },
+  get sessionOnlyPairingWarning() {
+    return translate("settings.localDrives.sessionOnlyPairingWarning");
+  },
   get reloadButton() {
     return translate("settings.localDrives.reloadButton");
   },

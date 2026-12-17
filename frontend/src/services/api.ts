@@ -161,6 +161,18 @@ export interface CrossBackendTransferOptions {
 
 type ClientConfig = Pick<AxiosRequestConfig, "headers">;
 
+function serializeCompanionJsonBody(data: unknown): string {
+  if (data === undefined || data === null) return "";
+  if (typeof data === "string") return data;
+  if (
+    typeof data === "object" &&
+    (Array.isArray(data) || Object.getPrototypeOf(data) === Object.prototype || Object.getPrototypeOf(data) === null)
+  ) {
+    return JSON.stringify(data);
+  }
+  throw new Error("This Companion auth slice supports JSON request bodies only");
+}
+
 const EXPIRED_EDIT_LOCK_CODE = "edit_lock_lost";
 
 function isExpiredEditLockResponse(status: number | undefined, body: string): boolean {
@@ -198,6 +210,9 @@ const DIRECTORY_LIST_REQUEST_TIMEOUT_MS = 40_000;
 const LOCAL_LINK_TARGET_REQUEST_TIMEOUT_MS = 15_000;
 const LOCAL_ARCHIVE_EXECUTION_POLL_INTERVAL_MS = 200;
 const LOCAL_ARCHIVE_CANCELLATION_MAX_REVISION_RETRIES = 3;
+const COMPANION_UPLOAD_BODY_LIMIT_BYTES = 10 * 1024 * 1024;
+const COMPANION_UPLOAD_MULTIPART_OVERHEAD_RESERVE_BYTES = 1024 * 1024;
+const COMPANION_UPLOAD_MAX_FILE_BYTES = COMPANION_UPLOAD_BODY_LIMIT_BYTES - COMPANION_UPLOAD_MULTIPART_OVERHEAD_RESERVE_BYTES;
 export interface ArchiveExecutionProgress {
   completedMembers: number;
   totalMembers?: number;
@@ -600,7 +615,11 @@ class ApiService {
       timeout: 10_000,
     });
     this.companionApi.interceptors.request.use(async (config) => {
-      Object.assign(config.headers, await companionSession.getSigningHeaders(config.method ?? "GET", this.companionApi.getUri(config)));
+      const serializedBody = serializeCompanionJsonBody(config.data);
+      Object.assign(
+        config.headers,
+        await companionSession.getSigningHeaders(config.method ?? "GET", this.companionApi.getUri(config), serializedBody)
+      );
       this.companionRequestStarts.set(config, performance.now());
       return config;
     });
@@ -649,26 +668,39 @@ class ApiService {
   }
 
   /**
-   * Build HMAC auth headers for companion requests.
+   * Build ECDSA auth headers for Companion requests.
    */
-  private async buildCompanionHeaders(method: string, url: string): Promise<Record<string, string>> {
-    return companionSession.getSigningHeaders(method, url);
+  private async buildCompanionHeaders(method: string, url: string, body?: string | Uint8Array): Promise<Record<string, string>> {
+    if (method.toUpperCase() === "POST" && body === undefined) {
+      throw new Error("This Companion auth slice requires the exact POST body bytes");
+    }
+    return companionSession.getSigningHeaders(method, url, body ?? "");
   }
 
-  /**
-   * Build HMAC auth as URL query parameters for companion viewer URLs.
-   *
-   * Used for `<img src>` / `<iframe>` contexts where headers can't be set.
-   * Returns a query string fragment: `hmac=...&ts=...&origin=...`
-   */
-  private async buildCompanionQueryAuth(url: string): Promise<string> {
-    return companionSession.getSignedQuery("GET", url);
+  /** Obtain a path-scoped, one-use Companion viewer ticket using signed JSON. */
+  private async issueCompanionViewerUrl(resourceUrl: string): Promise<string> {
+    const resource = new URL(resourceUrl);
+    const issueUrl = `${resource.origin}/api/viewer/tickets`;
+    const body = JSON.stringify({ method: "GET", path_and_query: resource.pathname + resource.search });
+    const headers = await this.buildCompanionHeaders("POST", issueUrl, body);
+    const response = await fetch(issueUrl, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body,
+    });
+    if (!response.ok) throw new Error(`Viewer URL preparation failed (${response.status})`);
+    const payload = (await response.json()) as { ticket?: unknown };
+    if (typeof payload.ticket !== "string" || payload.ticket.length === 0) {
+      throw new Error("Viewer URL preparation returned an invalid ticket");
+    }
+    resource.searchParams.append("ticket", payload.ticket);
+    return resource.href;
   }
 
   /**
    * Get the correct axios instance and extra config for a connection.
    *
-   * For local drives: returns the companion instance + HMAC headers.
+   * For local drives: returns the Companion instance (origin-bound ECDSA interceptor).
    * For server connections: returns the main instance (Bearer via interceptor).
    */
   private async getClientConfig(connectionId: string): Promise<{ client: AxiosInstance; extraConfig: ClientConfig }> {
@@ -2214,9 +2246,9 @@ class ApiService {
     return isLocalDrive(sourceConnectionId) !== isLocalDrive(destConnectionId);
   }
 
-  private async getTransferFetchHeaders(connectionId: string, method: string, url: string): Promise<Record<string, string>> {
+  private async getTransferFetchHeaders(connectionId: string, method: string, url: string, body?: string): Promise<Record<string, string>> {
     if (isLocalDrive(connectionId)) {
-      return this.buildCompanionHeaders(method, url);
+      return this.buildCompanionHeaders(method, url, body);
     }
     const token = authSession.getAccessToken();
     return token ? { Authorization: `Bearer ${token}` } : {};
@@ -2234,12 +2266,13 @@ class ApiService {
     }
     signal.throwIfAborted();
     const url = `${getBaseUrl(connectionId)}/browse/${encodeURIComponent(getBrowseSegment(connectionId))}/filesystem-search`;
-    const headers = await this.getTransferFetchHeaders(connectionId, "POST", url);
+    const body = JSON.stringify(request);
+    const headers = await this.getTransferFetchHeaders(connectionId, "POST", url, body);
     signal.throwIfAborted();
     const response = await fetch(url, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json", Accept: "application/x-ndjson" },
-      body: JSON.stringify(request),
+      body,
       signal,
     });
     if (!response.ok) {
@@ -2299,8 +2332,8 @@ class ApiService {
   /**
    * Upload a `Blob` to a destination path on any backend.
    *
-   * Uses multipart form data with a single `file` field, matching both
-   * the Python backend and the companion upload endpoints.
+   * Uses multipart form data with a `file` field and, for local edit-lock
+   * writes, signed lock-context fields. This matches both backend upload endpoints.
    */
   private async uploadFileBlob(
     connectionId: string,
@@ -2312,24 +2345,44 @@ class ApiService {
     const baseUrl = getBaseUrl(connectionId);
     const segment = getBrowseSegment(connectionId);
     const url = `${baseUrl}/browse/${segment}/upload?path=${encodeURIComponent(destPath)}`;
+    const localDrive = isLocalDrive(connectionId);
+    if (localDrive && blob.size > COMPANION_UPLOAD_MAX_FILE_BYTES) {
+      throw new Error(
+        "Companion uploads support files up to 9 MiB to leave room for multipart data under the 10 MiB authenticated-body limit. Reduce the file size and retry."
+      );
+    }
 
     const formData = new FormData();
     formData.append("file", blob, filename);
 
+    if (localDrive && params) {
+      for (const [name, value] of Object.entries(params)) formData.append(name, value);
+    }
+
     const headers: Record<string, string> = {};
-    const requestUrl = params ? `${url}&${new URLSearchParams(params).toString()}` : url;
-    if (isLocalDrive(connectionId)) {
-      Object.assign(headers, await this.buildCompanionHeaders("POST", requestUrl));
+    const requestUrl = localDrive || !params ? url : `${url}&${new URLSearchParams(params).toString()}`;
+    let response: Response;
+    if (localDrive) {
+      const request = new Request(requestUrl, { method: "POST", body: formData });
+      const serializedBody = await request.clone().arrayBuffer();
+      if (serializedBody.byteLength > COMPANION_UPLOAD_BODY_LIMIT_BYTES) {
+        throw new Error(
+          "The serialized Companion multipart body exceeds the 10 MiB authenticated-body limit. Reduce the file size or shorten the upload metadata and retry."
+        );
+      }
+      const exactBodyBytes = new Uint8Array(serializedBody);
+      Object.assign(headers, await this.buildCompanionHeaders("POST", request.url, exactBodyBytes));
+      for (const [name, value] of Object.entries(headers)) request.headers.set(name, value);
+      response = await fetch(request);
     } else {
       const token = authSession.getAccessToken();
       if (token) headers["Authorization"] = `Bearer ${token}`;
+      response = await fetch(requestUrl, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
     }
-
-    const response = await fetch(requestUrl, {
-      method: "POST",
-      headers,
-      body: formData,
-    });
 
     if (!response.ok) {
       const text = await response.text().catch(() => response.statusText);
@@ -2360,30 +2413,26 @@ class ApiService {
   // Viewer endpoints
 
   /**
-   * Build a direct URL for viewing a file.
-   *
-   * For companion connections, embeds HMAC auth in query params since
-   * these URLs may be used in `<img src>` / `<iframe>` where headers can't be set.
-   * Async because companion HMAC computation uses the Web Crypto API.
+   * Build a viewer URL, issuing a one-use Companion ticket for local drives.
    */
   async getViewUrl(connectionId: string, path: string): Promise<string> {
     const baseUrl = getBaseUrl(connectionId);
     const segment = getBrowseSegment(connectionId);
+    const resourceUrl = `${baseUrl}/viewer/${segment}/file?path=${encodeURIComponent(path)}`;
     if (isLocalDrive(connectionId)) {
-      const authParams = await this.buildCompanionQueryAuth(`${baseUrl}/viewer/${segment}/file?path=${encodeURIComponent(path)}`);
-      return `${baseUrl}/viewer/${segment}/file?path=${encodeURIComponent(path)}&${authParams}`;
+      return this.issueCompanionViewerUrl(resourceUrl);
     }
-    return `${baseUrl}/viewer/${segment}/file?path=${encodeURIComponent(path)}`;
+    return resourceUrl;
   }
 
   async getDownloadUrl(connectionId: string, path: string): Promise<string> {
     const baseUrl = getBaseUrl(connectionId);
     const segment = getBrowseSegment(connectionId);
+    const resourceUrl = `${baseUrl}/viewer/${segment}/download?path=${encodeURIComponent(path)}`;
     if (isLocalDrive(connectionId)) {
-      const authParams = await this.buildCompanionQueryAuth(`${baseUrl}/viewer/${segment}/download?path=${encodeURIComponent(path)}`);
-      return `${baseUrl}/viewer/${segment}/download?path=${encodeURIComponent(path)}&${authParams}`;
+      return this.issueCompanionViewerUrl(resourceUrl);
     }
-    return `${baseUrl}/viewer/${segment}/download?path=${encodeURIComponent(path)}`;
+    return resourceUrl;
   }
 
   async getFileBlob(connectionId: string, path: string, options: { signal?: AbortSignal } = {}): Promise<Blob> {
@@ -2463,17 +2512,18 @@ class ApiService {
     const baseUrl = getBaseUrl(connectionId);
     const localDrive = isLocalDrive(connectionId);
     const issueUrl = `${baseUrl}/${localDrive ? "download-intents" : "viewer/download-intents"}`;
+    const body = JSON.stringify({
+      [localDrive ? "drive" : "connection_id"]: getBrowseSegment(connectionId),
+      path,
+      ...(memberPath === undefined ? {} : { member_path: memberPath }),
+    });
     const response = await fetch(issueUrl, {
       method: "POST",
       headers: {
-        ...(await this.getTransferFetchHeaders(connectionId, "POST", issueUrl)),
+        ...(await this.getTransferFetchHeaders(connectionId, "POST", issueUrl, body)),
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({
-        [localDrive ? "drive" : "connection_id"]: getBrowseSegment(connectionId),
-        path,
-        ...(memberPath === undefined ? {} : { member_path: memberPath }),
-      }),
+      body,
       signal,
     });
     if (!response.ok) throw new Error(`Download preparation failed (${response.status})`);
@@ -2492,8 +2542,8 @@ class ApiService {
     link.remove();
   }
 
-  private async getSelectionDownloadHeaders(connectionId: string, url: string): Promise<Record<string, string>> {
-    const headers = await this.getTransferFetchHeaders(connectionId, "POST", url);
+  private async getSelectionDownloadHeaders(connectionId: string, url: string, body: string): Promise<Record<string, string>> {
+    const headers = await this.getTransferFetchHeaders(connectionId, "POST", url, body);
     if (isLocalDrive(connectionId)) {
       const token = authSession.getAccessToken();
       if (!token) throw new Error("Authentication is required to download a local selection");
@@ -2504,11 +2554,12 @@ class ApiService {
 
   async downloadSelectionArchive(connectionId: string, paths: string[], signal?: AbortSignal): Promise<void> {
     const url = `${getBaseUrl(connectionId)}/browse/${getBrowseSegment(connectionId)}/download-selection`;
-    const headers = await this.getSelectionDownloadHeaders(connectionId, url);
+    const body = JSON.stringify(paths);
+    const headers = await this.getSelectionDownloadHeaders(connectionId, url, body);
     const response = await fetch(url, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify(paths),
+      body,
       signal,
     });
     if (!response.ok) {
@@ -2521,11 +2572,12 @@ class ApiService {
 
   async downloadZipSelectionArchive(connectionId: string, archivePath: string, paths: string[], signal?: AbortSignal): Promise<void> {
     const url = `${getBaseUrl(connectionId)}/browse/${getBrowseSegment(connectionId)}/archive/download-selection`;
-    const headers = await this.getSelectionDownloadHeaders(connectionId, url);
+    const body = JSON.stringify({ archive_path: archivePath, paths });
+    const headers = await this.getSelectionDownloadHeaders(connectionId, url, body);
     const response = await fetch(url, {
       method: "POST",
       headers: { ...headers, "Content-Type": "application/json" },
-      body: JSON.stringify({ archive_path: archivePath, paths }),
+      body,
       signal,
     });
     if (!response.ok) {
@@ -2924,7 +2976,7 @@ class ApiService {
 
     let uri = `sambee://open?server=${serverUrl}&token=${uri_token}&connId=${connectionId}&path=${encodedPath}`;
 
-    if (themeJson && !companionSession.hasSecret()) {
+    if (themeJson && !companionSession.hasSigningKey()) {
       uri += `&theme=${btoa(themeJson)}`;
     }
 

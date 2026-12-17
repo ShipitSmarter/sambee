@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as companionHook from "../../hooks/useCompanion";
 import api from "../../services/api";
 import { authSession } from "../../services/authSession";
+import { companionSession } from "../../services/companionSession";
 import { resetCurrentUserSettingsStoreForTests } from "../../services/userSettingsStore";
 import { type ApiMock, createMockCurrentUserSettings, setupSuccessfulApiMocks } from "../../test/helpers";
 import { FileType } from "../../types";
@@ -106,11 +107,11 @@ describe("FileBrowser — URL Routing (Phase 3)", () => {
   });
   beforeEach(() => {
     vi.clearAllMocks();
+    companionSession.clearPairing();
     authSession.setAuthenticated(createMockAuthToken({ access_token: "fake-token", token_type: "bearer" }), false);
     localStorage.removeItem("selectedConnectionId");
     localStorage.removeItem("dual-pane-mode");
     localStorage.removeItem("active-pane");
-    localStorage.removeItem("companion_secret");
 
     setupSuccessfulApiMocks(api as unknown as ApiMock);
   });
@@ -1341,7 +1342,7 @@ describe("FileBrowser — URL Routing (Phase 3)", () => {
     });
 
     it("opens pairing settings when Companion has removed this origin's pairing", async () => {
-      localStorage.setItem("companion_secret", "old-secret");
+      await companionSession.storePairing();
       vi.mocked(api.listDirectory).mockRejectedValue({
         response: { status: 403, data: { code: "companion_pairing_not_found", detail: "Not paired with this origin" } },
       });
@@ -1355,8 +1356,13 @@ describe("FileBrowser — URL Routing (Phase 3)", () => {
       expect(await screen.findByTestId("settings-dialog")).toHaveAttribute("data-category", "local-drives");
     });
 
-    it("opens pairing settings when the browser secret is missing", async () => {
-      vi.mocked(api.listDirectory).mockRejectedValue(new Error("Not paired with companion"));
+    it("opens pairing settings when the origin signing key is missing", async () => {
+      vi.mocked(api.listDirectory).mockRejectedValue({
+        response: {
+          status: 403,
+          data: { code: "companion_pairing_not_found", detail: "Not paired with this origin" },
+        },
+      });
 
       await renderBrowserAndFlush("/browse/local/c/Users");
 
@@ -1367,7 +1373,7 @@ describe("FileBrowser — URL Routing (Phase 3)", () => {
     });
 
     it("keeps Retry for unrelated local-drive permission errors", async () => {
-      localStorage.setItem("companion_secret", "valid-secret");
+      await companionSession.storePairing();
       vi.mocked(api.listDirectory).mockRejectedValue({ response: { status: 403, data: { detail: "Permission denied" } } });
 
       await renderBrowserAndFlush("/browse/local/c/Users");
@@ -1378,7 +1384,7 @@ describe("FileBrowser — URL Routing (Phase 3)", () => {
     });
 
     it("keeps Retry for a temporary local-drive network failure", async () => {
-      localStorage.setItem("companion_secret", "valid-secret");
+      await companionSession.storePairing();
       vi.mocked(api.listDirectory).mockRejectedValue(new Error("Network Error"));
 
       await renderBrowserAndFlush("/browse/local/c/Users");
