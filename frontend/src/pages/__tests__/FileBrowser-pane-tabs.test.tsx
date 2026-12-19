@@ -160,7 +160,7 @@ describe("FileBrowser — Pane Tabs Integration", () => {
     await user.keyboard("/");
     await waitFor(() => expect(input).toHaveFocus());
     expect(api.startFilesystemSearch).toHaveBeenCalledOnce();
-    const refresh = screen.getByRole("button", { name: /refresh/i });
+    const refresh = screen.getByRole("button", { name: "Refresh" });
     expect(refresh).toBeDisabled();
     const searchList = screen.getByTestId("file-list-container");
     act(() => searchList.focus());
