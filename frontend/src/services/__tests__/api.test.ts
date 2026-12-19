@@ -1277,6 +1277,7 @@ describe("API Service", () => {
           file_browser_view_mode: "details",
           pane_mode: "dual",
           selected_connection_id: "conn-123",
+          live_directory_updates: {},
           viewer_associations: {},
         },
         text_editor: {
