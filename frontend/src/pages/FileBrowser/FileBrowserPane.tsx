@@ -18,7 +18,18 @@ import BlockOutlinedIcon from "@mui/icons-material/BlockOutlined";
 import CloudUploadOutlinedIcon from "@mui/icons-material/CloudUploadOutlined";
 import RefreshIcon from "@mui/icons-material/Refresh";
 import SearchIcon from "@mui/icons-material/Search";
-import { alpha, Box, Button, CircularProgress, FormControlLabel, IconButton, LinearProgress, Switch, Typography, useTheme } from "@mui/material";
+import {
+  alpha,
+  Box,
+  Button,
+  CircularProgress,
+  FormControlLabel,
+  IconButton,
+  LinearProgress,
+  Switch,
+  Typography,
+  useTheme,
+} from "@mui/material";
 import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { CompactBadge as Chip } from "../../components/CompactBadge";
@@ -52,8 +63,8 @@ import { getFileRowIdentity } from "../../utils/fileEntries";
 import { isConnectionReadOnly } from "./access";
 import type { BrowserItem } from "./contentProviders";
 import type { FileOperationAction, FileOperationPolicyContext } from "./fileOperationActions";
-import { getPaneTabLabel } from "./tabSessions";
 import { useLiveDirectoryUpdatesPreference } from "./preferences";
+import { getPaneTabLabel } from "./tabSessions";
 import type { PaneId, PaneMode, UseFileBrowserPaneReturn } from "./types";
 
 const PANE_PROGRESS_DELAY_MS = 200;
@@ -824,7 +835,11 @@ export const FileBrowserPane: React.FC<FileBrowserPaneProps> = ({
         <FormControlLabel
           sx={{ flexShrink: 0 }}
           control={
-            <Switch size="small" checked={liveDirectoryUpdates} onChange={(event: React.ChangeEvent<HTMLInputElement>) => setLiveDirectoryUpdates(event.target.checked)} />
+            <Switch
+              size="small"
+              checked={liveDirectoryUpdates}
+              onChange={(event: React.ChangeEvent<HTMLInputElement>) => setLiveDirectoryUpdates(event.target.checked)}
+            />
           }
           label={t("fileBrowser.liveDirectoryUpdates")}
         />
