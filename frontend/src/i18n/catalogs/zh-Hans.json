@@ -1272,6 +1272,7 @@
     }
   },
   "fileBrowser": {
+    "liveDirectoryUpdates": "目录实时更新",
     "archive": {
       "createTitle": "创建 ZIP 归档文件",
       "nameLabel": "归档文件名称",

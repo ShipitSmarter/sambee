@@ -1275,6 +1275,7 @@
     }
   },
   "fileBrowser": {
+    "liveDirectoryUpdates": "Verzeichnis live aktualisieren",
     "archive": {
       "createTitle": "ZIP-Archiv erstellen",
       "nameLabel": "Archivname",

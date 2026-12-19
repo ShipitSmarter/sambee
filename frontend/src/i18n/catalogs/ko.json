@@ -1110,6 +1110,7 @@
     }
   },
   "fileBrowser": {
+    "liveDirectoryUpdates": "디렉터리 실시간 업데이트",
     "chrome": {
       "statusBar": {
         "itemCount_other": "항목 {{count}}개",

@@ -664,6 +664,7 @@
   "settings.fileSearch.excludedExtensionsHelp": "1326bbb03b3a35dfafe40606987f5e40261f45e874badbb4e55f6db41be2ee49",
   "settings.fileSearch.excludedExtensionsNormalization": "cb8d4e54441365bf2c928d69a1ec2314f9744ba091e0a3cad94db8d677a7eb89",
   "settings.fileSearch.excludedExtensionsRemove": "7bb794ade957730d44280b7794f9da1383f6f04aadd5fb8af5b9a3c30c278879",
+  "fileBrowser.liveDirectoryUpdates": "c7912bcbbd00834deef50857e84818517b0c7a8bfff430ab5c9e8c5999d4d38d",
   "fileBrowser.search.modeSelectorAriaLabel": "6351b9951b1f603cc3c5970a2a12d0761177ac60ca0e663416f9b19ff757364b",
   "fileBrowser.search.modes.navigate": "1d4517db40bd7fa5fb755e488057bdde1f638551c210b7ca648730d52398039b",
   "fileBrowser.search.modes.quickNav": "17acc9e492c87ded15443940a965711c928391b0a7937b90c78ec5b4486a3aa9",

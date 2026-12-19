@@ -1228,6 +1228,7 @@
     }
   },
   "fileBrowser": {
+    "liveDirectoryUpdates": "Mises à jour en direct du répertoire",
     "archive": {
       "createTitle": "Créer une archive ZIP",
       "nameLabel": "Nom de l’archive",

@@ -1113,6 +1113,7 @@
     }
   },
   "fileBrowser": {
+    "liveDirectoryUpdates": "Live mapupdates",
     "chrome": {
       "statusBar": {
         "itemCount_one": "{{count}} item",

@@ -1119,6 +1119,7 @@
     }
   },
   "fileBrowser": {
+    "liveDirectoryUpdates": "Aktualizacje katalogu na żywo",
     "chrome": {
       "statusBar": {
         "itemCount_one": "{{count}} element",
